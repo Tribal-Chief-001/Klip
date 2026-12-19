@@ -25,8 +25,8 @@ Tags:
 Installers:
   - Architecture: x64
     InstallerType: inno
-    InstallerUrl: https://github.com/Tribal-Chief-001/Klip/releases/latest/download/Klip-Setup-0.13.0.exe
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000 # To be replaced on release publish
+    InstallerUrl: https://github.com/Tribal-Chief-001/Klip/releases/download/v0.13.0-alpha/Klip-Setup-0.13.0.exe
+    InstallerSha256: CA1EC5F7BBB47FC1A415C717C797EBC7EAF2E9F46D46F80DE6BAA7891C402069
     Scope: user
 ManifestType: singleton
 ManifestVersion: 1.6.0
