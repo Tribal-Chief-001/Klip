@@ -14,40 +14,25 @@ Klip kya hai? Ek device pe copy karo, doosre pe paste karo. Files aur folders bh
 
 ## Phone (Android)
 
-1. Phone ke browser mein <https://github.com/Tribal-Chief-001/Klip/releases> kholo, latest release mein **`Klip-Android.apk`** download karo.
+1. Phone pe direct download tap karo: [**`Klip-Android.apk`**](https://github.com/Tribal-Chief-001/Klip/releases/download/v0.13.0-alpha/Klip-Android.apk) (~13.6 MB, 64-bit) — ya sab releases dekho: <https://github.com/Tribal-Chief-001/Klip/releases>.
 2. Kholo → "Install unknown apps" allow karo → **Install**. Play Protect bole to **More details → Install anyway**.
 3. Klip kholo → upar **Setup** dabao. Yeh bahut zaroori hai: Notifications allow karo, **Unrestricted battery use** do, aur apne phone brand (Vivo/Xiaomi/Oppo/Samsung…) ka auto-start on karo. Warna screen band hone pe Android Klip ko band kar dega.
 
-## Laptop / PC
+## Laptop / PC (sirf 1 command)
 
-**Linux**
+**Linux & Mac (Apple chip M1/M2/M3/M4)**
 ```bash
-mkdir -p ~/.local/bin && cd ~/Downloads
-curl -L -O https://github.com/Tribal-Chief-001/Klip/releases/download/v0.13.0-alpha/klip-linux-x86_64
-install -Dm755 klip-linux-x86_64 ~/.local/bin/klip
-klip start && klip status
+curl -fsSL https://raw.githubusercontent.com/Tribal-Chief-001/Klip/main/scripts/install.sh | bash
 ```
-Auto-start: `klip install-service` phir `systemctl --user enable --now klip.service`. Poori detail: [Linux guide](01-linux.md).
+Yeh SHA-256 verify karta hai, binary install karta hai, PATH set karta hai, login auto-start service + tray icon turant chalu kar deta hai (Mac pe quarantine flag bhi hata deta hai). Mac pe "Allow incoming connections" aaye to **Allow** dabao. Poori detail: [Linux guide](01-linux.md) · [macOS guide](02-macos.md).
 
-**Mac (sirf Apple chip M1/M2/…)**
-```bash
-mkdir -p ~/.local/bin && cd ~/Downloads
-curl -L -O https://github.com/Tribal-Chief-001/Klip/releases/download/v0.13.0-alpha/klip-macos-arm64
-install -m755 klip-macos-arm64 ~/.local/bin/klip
-xattr -d com.apple.quarantine ~/.local/bin/klip
-klip start && klip status
-```
-"Developer cannot be verified" aaye to System Settings → Privacy & Security → **Open Anyway**. Poori detail: [macOS guide](02-macos.md).
-
-**Windows (PowerShell)**
+**Windows (PowerShell — 1 command)**
 ```powershell
-mkdir $env:USERPROFILE\Klip -Force; cd $env:USERPROFILE\Klip
-Invoke-WebRequest https://github.com/Tribal-Chief-001/Klip/releases/download/v0.13.0-alpha/klip-windows-x86_64.exe -OutFile klip.exe
-.\klip.exe start; .\klip.exe status
+irm https://raw.githubusercontent.com/Tribal-Chief-001/Klip/main/scripts/install.ps1 | iex
 ```
-SmartScreen bole to **More info → Run anyway**. Firewall poochhe to **Private networks → Allow**. Poori detail (PATH, auto-start): [Windows guide](03-windows.md).
+Ya bina terminal ke seedha [**`Klip-Setup-0.13.0.exe`**](https://github.com/Tribal-Chief-001/Klip/releases/download/v0.13.0-alpha/Klip-Setup-0.13.0.exe) run karo. SmartScreen bole to **More info → Run anyway**. Firewall poochhe to **Private networks → Allow**. Poori detail: [Windows guide](03-windows.md).
 
-(Naya version aaya ho to Releases page se latest tag lo; `v0.13.0-alpha` ki jagah wahi likho.)
+*(Uninstall karna ho? Linux/Mac: same `install.sh` command ke end mein `bash -s -- --uninstall`. Windows: `install.ps1` ke saath `-Uninstall`.)*
 
 ## Link karna (ek baar)
 

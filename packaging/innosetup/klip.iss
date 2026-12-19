@@ -57,7 +57,8 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "tray install"; Tasks: startup; Flags: runhidden
-Filename: "{app}\{#MyAppExeName}"; Parameters: "start"; Description: "Launch Klip background daemon"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "start"; Description: "Launch Klip background daemon"; Flags: nowait postinstall skipifsilent runhidden
+Filename: "{app}\{#MyAppExeName}"; Parameters: "tray start"; Description: "Show Klip icon in the system tray"; Flags: nowait postinstall skipifsilent runhidden
 
 [UninstallRun]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "stop"; Flags: runhidden; RunOnceId: "StopKlip"

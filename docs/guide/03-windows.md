@@ -1,12 +1,28 @@
 # Klip on Windows
 
-Time needed: about 10 minutes.
+Time needed: about 1 minute.
 
 > **Honest warning.** The Windows program was built and tested only on an automatic test machine (GitHub's), never on a real PC by the author. It starts a daemon, talks to it, and passes its tests there. Everything below is written from the code and those tests. If a step does not work for you, please [open an issue](https://github.com/Tribal-Chief-001/Klip/issues) and say which step.
 
 **What you need:** Windows 10 or 11, 64-bit. Nothing else to install.
 
-## Step 1: get the program
+## Step 1: install and start
+
+### Option A: 1-click GUI installer (easiest — no terminal)
+
+Download and run [**`Klip-Setup-0.13.0.exe`**](https://github.com/Tribal-Chief-001/Klip/releases/download/v0.13.0-alpha/Klip-Setup-0.13.0.exe). It installs `klip.exe` (no admin required), adds it to your User PATH, configures login startup for both the daemon and tray icon, and launches both when you click Finish. Skip Steps 2 and 4 below and go straight to **[Link your devices](05-link-devices.md)** (`klip pair`).
+
+### Option B: 1-command PowerShell install
+
+Open **PowerShell** (press the Windows key, type *PowerShell*, press Enter) and paste:
+
+```powershell
+irm https://raw.githubusercontent.com/Tribal-Chief-001/Klip/main/scripts/install.ps1 | iex
+```
+
+This stops any older `klip.exe`, downloads the newest release, verifies SHA-256, installs `%LOCALAPPDATA%\Klip\bin\klip.exe`, updates User PATH, registers login startup for **both** the daemon and tray icon, starts both immediately, and runs `klip status`. Skip Steps 2 and 4 and run `klip pair`. Re-run anytime to update.
+
+### Option C: download manually
 
 1. Open **PowerShell** (press the Windows key, type *PowerShell*, press Enter).
 2. Paste, one block at a time:
@@ -104,6 +120,8 @@ More in [Everyday use](06-daily-use.md).
 
 ## Update
 
+Re-run the 1-command PowerShell installer (Option B) or run the newer `Klip-Setup-*.exe` installer. Your links are kept. Or manually:
+
 ```powershell
 klip stop
 Invoke-WebRequest https://github.com/Tribal-Chief-001/Klip/releases/download/<NEWTAG>/klip-windows-x86_64.exe -OutFile $env:USERPROFILE\Klip\klip.exe
@@ -113,6 +131,16 @@ klip start
 (Replace `<NEWTAG>` with the newest tag. If `klip.exe` is in use, run `klip stop` first and wait a few seconds.) Your links are kept.
 
 ## Remove Klip completely
+
+If you installed with `Klip-Setup-*.exe`, uninstall **Klip** from *Settings → Apps → Installed apps*.
+
+If you used `install.ps1`, run:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Tribal-Chief-001/Klip/main/scripts/install.ps1))) -Uninstall
+```
+
+Or manually:
 
 ```powershell
 klip tray uninstall

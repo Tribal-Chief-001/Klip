@@ -6,10 +6,12 @@ Time needed: about 10 minutes. **Needs Android 8.0 or newer.** Tested on an Andr
 
 Do this **on the phone**.
 
-1. Open this page in the phone's browser: <https://github.com/Tribal-Chief-001/Klip/releases> and open the newest release.
-2. Under **Assets**, tap **`Klip-Android.apk`** (about 11 MB, for 64-bit phones, which is nearly every phone made since 2017). Only if your phone is very old and 32-bit, take `Klip-Android-armv7.apk`.
+1. Tap to download directly on the phone: [**`Klip-Android.apk`**](https://github.com/Tribal-Chief-001/Klip/releases/download/v0.13.0-alpha/Klip-Android.apk) (~13.6 MB, 64-bit — nearly every phone made since 2017). Only for very old 32-bit phones: [`Klip-Android-armv7.apk`](https://github.com/Tribal-Chief-001/Klip/releases/download/v0.13.0-alpha/Klip-Android-armv7.apk).
+2. Or browse all versions & checksums at <https://github.com/Tribal-Chief-001/Klip/releases>.
 3. When the download finishes, tap it to open. Android says it can't install apps from this source: tap **Settings** and switch on **Allow from this source** for your browser (or your Files app), go back, then tap **Install**.
 4. If *Play Protect* says it has not seen the app before, tap **More details → Install anyway**. Klip is not on the Play Store, so this is normal.
+
+*(Developers using USB `adb`: `curl -fsSLO https://github.com/Tribal-Chief-001/Klip/releases/download/v0.13.0-alpha/Klip-Android.apk && adb install -r Klip-Android.apk`)*
 
 (Optional but good: next to each file there is a `.sha256` file with its checksum, if you want to check the download on a computer.)
 

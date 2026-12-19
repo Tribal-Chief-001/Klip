@@ -1,12 +1,22 @@
 # Klip on Linux
 
-Time needed: about 5 minutes. Tested on a real machine (Linux Mint, X11).
+Time needed: about 1 minute (1 command). Tested on a real machine (Linux Mint, X11).
 
-**What you need:** a 64-bit Intel/AMD computer, a desktop session (X11, see the Wayland note below), internet for the first link. The ready-made program was built on Linux Mint 22 / Ubuntu 24.04 (glibc 2.39). On an older distribution, [build it from source](#option-b-build-it-yourself) instead.
+**What you need:** a 64-bit Intel/AMD computer, a desktop session (X11, see the Wayland note below), internet for the first link. The ready-made program was built on Linux Mint 22 / Ubuntu 24.04 (glibc 2.39). On an older distribution, [build it from source](#option-c-build-it-yourself) instead.
 
-## Step 1: get the program
+## Step 1: install and start
 
-### Option A: download the ready-made program (easiest)
+### Option A: 1-command install (fastest — recommended)
+
+Open a terminal and paste:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tribal-Chief-001/Klip/main/scripts/install.sh | bash
+```
+
+This verifies the SHA-256 checksum, installs `~/.local/bin/klip`, adds it to `PATH` if missing, sets up and (re)starts `klip.service`, configures + launches the tray icon (if a desktop session is active), and prints `klip status`. Skip Steps 2 and 4 below and go straight to **[Link your devices](05-link-devices.md)** (`klip pair`). Re-run the same command anytime to update.
+
+### Option B: download manually
 
 Open a terminal and paste these lines one block at a time.
 
@@ -39,7 +49,7 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 
 close the terminal, open a new one, and try again.
 
-### Option B: build it yourself
+### Option C: build it yourself
 
 Needs about 5 minutes and 2 GB of disk. Install Rust (1.91 or newer) from <https://rustup.rs>, then:
 
@@ -114,7 +124,7 @@ Klip reads and writes the **X11** clipboard. On a Wayland desktop it works only 
 
 ## Update
 
-Download the new `klip-linux-x86_64` as in Step 1, then:
+Re-run the 1-command installer from Option A (it verifies SHA-256, replaces the binary atomically, and restarts `klip.service` cleanly). Or manually download the new `klip-linux-x86_64`, then:
 
 ```bash
 klip stop
@@ -125,6 +135,14 @@ klip start
 If you use the service, `systemctl --user restart klip.service` instead of stop/start. Your links are kept.
 
 ## Remove Klip completely
+
+1-command uninstall:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tribal-Chief-001/Klip/main/scripts/install.sh | bash -s -- --uninstall
+```
+
+Or manually:
 
 ```bash
 klip tray uninstall
