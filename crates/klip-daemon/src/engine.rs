@@ -160,6 +160,7 @@ impl DaemonEngine {
         let mut prune = interval(Duration::from_secs(600));
         prune.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut stop_signals = StopSignals::new();
+        let mut ipc_done = false;
         let mut ipc_failed = false;
 
         loop {
@@ -187,6 +188,7 @@ impl DaemonEngine {
                 }
                 _ = prune.tick() => self.sync.history.prune_expired(),
                 _ = &mut ipc_task => {
+                    ipc_done = true;
                     if !self.shutdown.is_triggered() {
                         ipc_failed = true;
                         self.shutdown.trigger();
@@ -202,7 +204,7 @@ impl DaemonEngine {
         }
 
         self.core.stop().await;
-        if !ipc_failed {
+        if !ipc_done {
             let _ = ipc_task.await;
         }
         if ipc_failed {
