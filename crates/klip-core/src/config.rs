@@ -213,14 +213,20 @@ impl DaemonConfig {
 }
 
 fn default_device_name() -> String {
-    let name = hostname::get()
+    let raw = hostname::get()
         .ok()
         .and_then(|h| h.into_string().ok())
         .unwrap_or_default();
-    if name.trim().is_empty() {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
         "Klip device".to_string()
     } else {
-        name
+        cleaned
     }
 }
 

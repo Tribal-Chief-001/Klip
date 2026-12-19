@@ -28,7 +28,7 @@ tokio = { version = "1.40", features = ["rt", "rt-multi-thread", "net", "time", 
 # Cryptography & Security
 blake3 = "1.5"
 rand = "0.8"
-ed25519-dalek = { version = "2.1", features = ["rand_core", "serde", "zeroize"] }
+ed25519-dalek = { version = "3.0", features = ["zeroize"] }
 zeroize = { version = "1.8", features = ["derive", "zeroize_derive"] }
 
 # Serialization & Diff

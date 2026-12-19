@@ -9,6 +9,7 @@ fn install_service_writes_the_systemd_unit_into_home_and_says_what_to_run() {
     let out = Command::new(env!("CARGO_BIN_EXE_klip"))
         .arg("install-service")
         .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
         .env("KLIP_CONFIG_DIR", home.join("cfg"))
         .output()
         .unwrap();

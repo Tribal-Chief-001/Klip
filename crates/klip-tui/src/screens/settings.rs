@@ -499,7 +499,10 @@ pub fn view(app: &AppState, theme: &Theme, f: &mut Frame, area: Rect) {
     let mut notes: Vec<Line> = Vec::new();
     if let Some(e) = &s.load_error {
         notes.push(Line::from(Span::styled(
-            format!("✗ config.json cannot be read: {}", one_line(e)),
+            truncate(
+                &format!("✗ config.json cannot be read: {}", one_line(e)),
+                banner.width as usize,
+            ),
             theme.st_bad(),
         )));
         notes.push(Line::from(Span::styled(

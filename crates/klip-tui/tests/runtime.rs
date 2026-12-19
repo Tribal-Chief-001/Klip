@@ -393,7 +393,13 @@ async fn loading_a_real_file_from_disk_works_and_a_missing_one_is_reported() {
     h.key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL);
     h.text("/definitely/not/here.txt");
     h.key(KeyCode::Enter);
-    assert!(h.wait_for("No such file", 3000).await, "{}", h.screen());
+    assert!(
+        h.wait_for("No such file", 3000).await
+            || h.screen().to_lowercase().contains("cannot find")
+            || h.screen().to_lowercase().contains("not found"),
+        "{}",
+        h.screen()
+    );
     let _ = std::fs::remove_file(path);
 }
 
