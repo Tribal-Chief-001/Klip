@@ -137,7 +137,8 @@ pub fn assert_snapshot(name: &str, actual: &str) {
         )
     });
     assert_eq!(
-        actual, want,
+        actual,
+        want.replace("\r\n", "\n"),
         "snapshot {name} changed; if intended, regenerate and review the diff"
     );
 }
