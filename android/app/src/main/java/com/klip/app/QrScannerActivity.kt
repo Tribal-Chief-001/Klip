@@ -49,7 +49,7 @@ class QrScannerActivity : Activity() {
 
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(16))
+            setPadding(dp(20), dp(16), dp(20), dp(16))
             background = rounded(withAlpha(0xFF000000.toInt(), 0.55f), 0f)
         }
         top.addView(tv("Scan the code", 22f, pal.text, 2))
@@ -100,12 +100,12 @@ class QrScannerActivity : Activity() {
                 val text = result?.text?.trim() ?: return
                 if (handled || text.isEmpty() || !isValidPairingTicket(text)) return // keep looking
                 handled = true
-                barcodeView.pause()
+                barcodeView.pauseAndWait()
                 setResult(RESULT_OK, Intent().putExtra(EXTRA_SCANNED_TICKET, text))
                 finish()
             }
         })
-        barcodeView.resume()
+        // onResume() handles starting the camera preview cleanly without double resume.
     }
 
     override fun onResume() {

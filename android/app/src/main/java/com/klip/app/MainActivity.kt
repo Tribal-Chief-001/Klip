@@ -146,13 +146,19 @@ class MainActivity : Activity() {
 
         // Folders: pick one with the system's picker and send it to the linked devices.
         b.add(secondaryButton(this, pal, "Send a folder") {
-            @Suppress("DEPRECATION")
-            startActivityForResult(
-                Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-                ),
-                REQ_FOLDER
-            )
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(
+                    Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                    ),
+                    REQ_FOLDER
+                )
+            } catch (_: Throwable) {
+                android.widget.Toast.makeText(
+                    this, "No folder picker is available on this device.", android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
         }, bottom = 22)
 
         // Devices.
@@ -206,6 +212,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        pairing.dismiss()
         scope.cancel()
         super.onDestroy()
     }

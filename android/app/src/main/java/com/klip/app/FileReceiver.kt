@@ -51,9 +51,13 @@ object FileReceiver {
             if (copyToDownloads(app, staged, shown, rel)) {
                 // The folder it came in is left: the engine may be about to put the next file of a folder send there,
                 // and it removes folders that stay empty (an hour after the send), as does the service at start.
-                staged.delete()
+                if (!staged.delete()) {
+                    Log.w(TAG, "could not delete staged file after copy: ${staged.path}")
+                }
                 val (id, text) = noticeFor(from, size)
-                notify(app, text, downloads(app), id)
+                val targetIntent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val pi = if (targetIntent.resolveActivity(app.packageManager) != null) downloads(app) else openKlip(app)
+                notify(app, text, pi, id)
             } else {
                 notify(app, "Received a file from $from but could not save it to Downloads. It is kept inside Klip.", openKlip(app))
             }
@@ -106,15 +110,6 @@ object FileReceiver {
         } catch (e: Throwable) {
             runCatching { target.delete() }
             false
-        }
-    }
-
-    private fun pruneEmptyParents(ctx: Context, dir: File?) {
-        val root = File(ctx.filesDir, "incoming")
-        var d = dir
-        while (d != null && d != root && d.path.startsWith(root.path) && d.list()?.isEmpty() == true) {
-            d.delete()
-            d = d.parentFile
         }
     }
 

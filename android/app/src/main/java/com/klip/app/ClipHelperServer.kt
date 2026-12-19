@@ -30,8 +30,11 @@ object ClipHelperServer {
     private const val KEY_TOKEN = "helper_token"
 
     @Volatile private var started = false
+    @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var current: Socket? = null
     @Volatile private var token: ByteArray = ByteArray(0)
+    private val currentLock = Any()
+    private val connSlots = java.util.concurrent.Semaphore(4)
 
     /** True while a verified helper is connected. */
     @Volatile var connected = false
@@ -63,11 +66,39 @@ object ClipHelperServer {
             started = false
             return
         }
-        while (true) {
-            val client = try { server.accept() } catch (e: IOException) { break }
-            Thread({ handle(client) }, "klip-helper-link").apply { isDaemon = true }.start()
+        serverSocket = server
+        try {
+            while (started) {
+                val client = try { server.accept() } catch (e: IOException) { break }
+                if (!connSlots.tryAcquire()) {
+                    runCatching { client.close() }
+                    continue
+                }
+                Thread({
+                    try {
+                        handle(client)
+                    } finally {
+                        connSlots.release()
+                    }
+                }, "klip-helper-link").apply { isDaemon = true }.start()
+            }
+        } finally {
+            serverSocket = null
+            runCatching { server.close() }
+            started = false
         }
+    }
+
+    @Synchronized
+    fun stopServer() {
         started = false
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        synchronized(currentLock) {
+            runCatching { current?.close() }
+            current = null
+            connected = false
+        }
     }
 
     private fun handle(c: Socket) {
@@ -81,9 +112,11 @@ object ClipHelperServer {
                 return
             }
             c.soTimeout = 0
-            current?.let { runCatching { it.close() } } // a new helper replaces an old one
-            current = c
-            connected = true
+            synchronized(currentLock) {
+                current?.let { runCatching { it.close() } } // a new helper replaces an old one
+                current = c
+                connected = true
+            }
             Log.i(TAG, "clipboard helper connected")
             while (true) {
                 val len = input.readInt()
@@ -95,9 +128,11 @@ object ClipHelperServer {
         } catch (e: IOException) {
             // helper went away
         } finally {
-            if (current === c) {
-                current = null
-                connected = false
+            synchronized(currentLock) {
+                if (current === c) {
+                    current = null
+                    connected = false
+                }
             }
             runCatching { c.close() }
         }

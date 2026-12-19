@@ -3,7 +3,7 @@
 
 #define MyAppName "Klip"
 #ifndef MyAppVersion
-#define MyAppVersion "0.12.0"
+#define MyAppVersion "0.13.0"
 #endif
 #define MyAppPublisher "TribalChief"
 #define MyAppURL "https://github.com/Tribal-Chief-001/Klip"
@@ -28,6 +28,8 @@ SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
 ChangesEnvironment=yes
+CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -54,7 +56,12 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath(ExpandConstant('{app}')); Tasks: addtopath
 
 [Run]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "tray install"; Tasks: startup; Flags: runhidden
 Filename: "{app}\{#MyAppExeName}"; Parameters: "start"; Description: "Launch Klip background daemon"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "stop"; Flags: runhidden; RunOnceId: "StopKlip"
+Filename: "{app}\{#MyAppExeName}"; Parameters: "tray uninstall"; Flags: runhidden; RunOnceId: "UninstallKlipTray"
 
 [Code]
 function NeedsAddPath(Param: string): boolean;
@@ -68,4 +75,28 @@ begin
   end;
   { Look for the path with leading and trailing semicolons }
   Result := Pos(';' + UpperCase(Param) + ';', ';' + UpperCase(OrigPath) + ';') = 0;
+end;
+
+procedure RemoveFromPath(Param: string);
+var
+  OrigPath, NewPath, Needle: string;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OrigPath) then
+    exit;
+  Needle := ';' + Param;
+  NewPath := OrigPath;
+  StringChangeEx(NewPath, Needle, '', True);
+  if NewPath = OrigPath then
+  begin
+    Needle := Param + ';';
+    StringChangeEx(NewPath, Needle, '', True);
+  end;
+  if NewPath <> OrigPath then
+    RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', NewPath);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    RemoveFromPath(ExpandConstant('{app}'));
 end;

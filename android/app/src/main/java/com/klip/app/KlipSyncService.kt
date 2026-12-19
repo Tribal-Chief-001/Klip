@@ -65,20 +65,22 @@ class KlipSyncService : Service() {
             Handler(Looper.getMainLooper()).postDelayed({ start(ctx) }, 600)
         }
 
-        fun start(ctx: Context) {
+        fun start(ctx: Context): Boolean {
             val intent = Intent(ctx, KlipSyncService::class.java).setAction(ACTION_START)
-            try {
+            return try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     ctx.startForegroundService(intent)
                 } else {
                     ctx.startService(intent)
                 }
+                true
             } catch (e: Throwable) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
                     Log.w(TAG, "Cannot start foreground service from background: ${e.message}")
-                    throw e
+                } else {
+                    Log.e(TAG, "Cannot start service: ${e.message}", e)
                 }
-                Log.e(TAG, "Cannot start service: ${e.message}", e)
+                false
             }
         }
 
@@ -107,8 +109,17 @@ class KlipSyncService : Service() {
     private lateinit var clipboard: ClipboardManager
     private lateinit var writer: ClipboardWriter
     private var multicastLock: WifiManager.MulticastLock? = null
-    private var started = false
-    private var lastShown = ""
+    @Volatile private var started = false
+    @Volatile private var lastShown = ""
+    private var connectivity: android.net.ConnectivityManager? = null
+    private val networkCallback = object : android.net.ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: android.net.Network) {
+            refreshNotification()
+        }
+        override fun onLost(network: android.net.Network) {
+            refreshNotification()
+        }
+    }
     private var note: String? = null
     private var noteUntil = 0L
     @Volatile private var burstUntil = 0L
@@ -189,6 +200,8 @@ class KlipSyncService : Service() {
             addAction(Intent.ACTION_SCREEN_OFF)
         })
         if (power.isInteractive) main.post(ticker)
+        connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+        runCatching { connectivity?.registerDefaultNetworkCallback(networkCallback) }
         Watchdog.schedule(this)
         running = true
     }
@@ -339,7 +352,7 @@ class KlipSyncService : Service() {
             setTextViewText(R.id.line, line)
             setOnClickPendingIntent(R.id.send, send)
         }
-        return NotificationCompat.Builder(this, CHANNEL_SERVICE)
+        val builder = NotificationCompat.Builder(this, CHANNEL_SERVICE)
             .setSmallIcon(R.drawable.ic_stat_klip)
             .setColor(0xFF4D7A00.toInt())
             .setContentTitle(summary.title)
@@ -347,14 +360,16 @@ class KlipSyncService : Service() {
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setCustomContentView(view)
             .setContentIntent(open)
-            .setDeleteIntent(repost)
             .setOngoing(true)
             .setShowWhen(false)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
+        if (running) {
+            builder.setDeleteIntent(repost)
+        }
+        return builder.build()
     }
 
     private fun showForeground(text: String) =
@@ -363,14 +378,15 @@ class KlipSyncService : Service() {
     /** (Re)attach the notification to the foreground service. Also puts it back when it was removed. */
     private fun postForeground(summary: StatusText.Summary) {
         val n = buildNotification(summary)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            // dataSync has a 6 h/24 h limit and cannot start from BOOT_COMPLETED once an app targets
-            // Android 15; an always-on peer connection is what specialUse is for.
-            startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIFICATION_ID, n)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIFICATION_ID, n)
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "postForeground failed: ${e.message}", e)
+            stopSelf()
         }
     }
 
@@ -424,8 +440,10 @@ class KlipSyncService : Service() {
         main.removeCallbacks(ticker)
         main.removeCallbacks(multicastBurstReleaseRunnable)
         runCatching { unregisterReceiver(screenReceiver) }
+        runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
         runCatching { clipboard.removePrimaryClipChangedListener(clipListener) }
         releaseMulticastLock()
+        ClipHelperServer.stopServer()
         KlipRuntime.transfersChanged = null
         runCatching { transfers.stop() }
         scope.cancel()

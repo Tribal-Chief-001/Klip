@@ -22,14 +22,24 @@ pub(crate) enum PairReply {
     Rejected { reason: String },
 }
 
-/// Strip control characters and limit length of a peer-supplied display name.
+fn is_bidi_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Strip control and BiDi characters, trim whitespace, and limit length of a peer-supplied display name.
 pub(crate) fn sanitize_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_DEVICE_NAME_CHARS)
+        .filter(|c| !c.is_control() && !is_bidi_format(*c))
         .collect();
-    let trimmed = cleaned.trim();
+    let trimmed: String = cleaned.trim().chars().take(MAX_DEVICE_NAME_CHARS).collect();
+    let trimmed = trimmed.trim();
     if trimmed.is_empty() {
         "Unnamed device".to_string()
     } else {

@@ -120,15 +120,22 @@ impl KeyStore {
     ) -> Result<(Self, DeviceIdentity), String> {
         let p = path.as_ref();
         if p.exists() {
+            let meta = fs::symlink_metadata(p).map_err(|e| e.to_string())?;
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to load keystore from a symbolic link".to_string());
+            }
             // Older versions wrote this file world/group readable; tighten on every load.
-            restrict_to_owner(p, 0o600);
-            let data = fs::read_to_string(p).map_err(|e| e.to_string())?;
+            if let Err(e) = restrict_to_owner(p, 0o600) {
+                eprintln!("[klip-crypto] warning: failed to tighten keystore permissions: {e}");
+            }
+            let data = Zeroizing::new(fs::read_to_string(p).map_err(|e| e.to_string())?);
             let mut store: KeyStore = serde_json::from_str(&data).map_err(|e| e.to_string())?;
             let seed = Zeroizing::new(hex_decode(&store.identity_seed_hex)?);
-            let arr: [u8; 32] = seed
-                .as_slice()
-                .try_into()
-                .map_err(|_| "Corrupted identity seed".to_string())?;
+            let arr: Zeroizing<[u8; 32]> = Zeroizing::new(
+                seed.as_slice()
+                    .try_into()
+                    .map_err(|_| "Corrupted identity seed".to_string())?,
+            );
             let identity = DeviceIdentity::from_seed(&arr);
             if store.version < KEYSTORE_VERSION {
                 // Legacy peers were bound to a symmetric key of the retired protocol.
@@ -140,7 +147,11 @@ impl KeyStore {
         } else {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
-                restrict_to_owner(parent, 0o700);
+                if let Err(e) = restrict_to_owner(parent, 0o700) {
+                    eprintln!(
+                        "[klip-crypto] warning: failed to tighten config dir permissions: {e}"
+                    );
+                }
             }
             let (store, identity) = Self::new(default_name.to_string());
             store.save(p)?;
@@ -149,7 +160,7 @@ impl KeyStore {
     }
 
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let json = Zeroizing::new(serde_json::to_string_pretty(self).map_err(|e| e.to_string())?);
         write_private_file(path.as_ref(), json.as_bytes())
     }
 
@@ -167,20 +178,21 @@ impl KeyStore {
 }
 
 /// Restrict a file or directory to the owner (POSIX mode on Unix, owner-only SID DACL on Windows).
-pub fn restrict_to_owner(path: &Path, mode: u32) {
+pub fn restrict_to_owner(path: &Path, mode: u32) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
     #[cfg(windows)]
     {
         let _ = mode;
-        let _ = restrict_to_owner_windows(path);
+        restrict_to_owner_windows(path)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, mode);
+        Ok(())
     }
 }
 
@@ -238,8 +250,10 @@ fn restrict_to_owner_windows(path: &Path) -> std::io::Result<()> {
         CloseHandle(token);
         let sid = sid?;
 
-        // D:P(A;;GA;;;<SID>): Protected DACL (inheritance blocked), Generic All for current user SID only
-        let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid})")
+        // D:P(A;[flags];GA;;;<SID>): Protected DACL (inheritance blocked), Generic All for current user SID only.
+        // Directories get (OI)(CI) so newly created children inherit owner-only access.
+        let flags = if path.is_dir() { "OICI" } else { "" };
+        let sddl: Vec<u16> = format!("D:P(A;{flags};GA;;;{sid})")
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -275,27 +289,40 @@ fn restrict_to_owner_windows(path: &Path) -> std::io::Result<()> {
 }
 
 /// Atomically write a secret file that is created with mode 0600 (never briefly world-readable):
-/// temp file, fsync, rename. The old file stays untouched when any step fails.
+/// exclusive temp file, fsync, close, rename, dir fsync. The old file stays untouched when any step fails.
 pub fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
     // A name of its own per call: two saves at once (two clients, two threads) must not share a file.
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp{}-{n}", std::process::id()));
-    let written = (|| {
+    let (tmp, mut f) = loop {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = path.with_extension(format!("tmp{}-{n}", std::process::id()));
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        // create_new(true) uses O_CREAT|O_EXCL on Unix, refusing pre-existing files and symlinks.
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
-        // A pre-existing temp file keeps its old mode; force it.
-        restrict_to_owner(&tmp, 0o600);
+        match opts.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let written = (|| {
+        restrict_to_owner(&tmp, 0o600).map_err(|e| e.to_string())?;
         f.write_all(data).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
         fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-        restrict_to_owner(path, 0o600);
+        restrict_to_owner(path, 0o600).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     })();
     if written.is_err() {
@@ -448,7 +475,12 @@ mod tests {
         // Saving again must keep it private and leave no temp file behind.
         store.save(&path).unwrap();
         assert_eq!(mode(&path), 0o600);
-        assert!(!path.with_extension("tmp").exists());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

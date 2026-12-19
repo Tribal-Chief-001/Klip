@@ -5,7 +5,7 @@
 │The QR code needs a window of 81×29 (this one is 60×16):  │
 │make it bigger, or use the ticket below.                  │
 │                                                          │
-│Ticket (single use):                                      │
+│Ticket:                                                   │
 │  klip1ABCDEFGHJKLMNPQRSTUVWXYZ23456789ABCDEFGHJKLMNPQRSTU│
 │  VWXYZ23456789ABCDEFGHJKLMNPQRSTUVWXYZ23456789ABCDEFGHJKL│
 │  MNPQRSTUVWXYZ23456789                                   │

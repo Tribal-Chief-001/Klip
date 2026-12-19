@@ -11,6 +11,14 @@ on:
       - '.github/workflows/android.yml'
     tags:
       - "v*.*.*"
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - 'android/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/android.yml'
   workflow_dispatch:
 
 permissions:
@@ -66,6 +74,10 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Run Android unit tests and lint
+        working-directory: ./android
+        run: gradle testDebugUnitTest lintDebug --stacktrace
+
       - name: Build APK via Gradle (release-signed when the signing secrets exist)
         working-directory: ./android
         env:
@@ -80,6 +92,9 @@ jobs:
             gradle assembleRelease --stacktrace
             echo "APK_DIR=app/build/outputs/apk/release" >> "$GITHUB_ENV"
             echo "APK_SUFFIX=release" >> "$GITHUB_ENV"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "::error::Release tag requires Android signing secrets (refusing to publish unsigned/debug APK)"
+            exit 1
           else
             echo "::warning::No signing secrets available (fork or missing secrets): building a DEBUG-signed APK"
             gradle assembleDebug --stacktrace
@@ -89,16 +104,29 @@ jobs:
 
       # One APK per CPU type (Gradle ABI splits). Klip-Android.apk is arm64-v8a: every phone made since
       # about 2017. Klip-Android-armv7.apk is only for old 32-bit-only phones.
-      - name: Rename APKs and write checksums
+      - name: Rename APKs, verify 16 KB alignment and write checksums
         run: |
           cp "android/$APK_DIR/app-arm64-v8a-$APK_SUFFIX.apk" ./Klip-Android.apk
           cp "android/$APK_DIR/app-armeabi-v7a-$APK_SUFFIX.apk" ./Klip-Android-armv7.apk
           sha256sum Klip-Android.apk > Klip-Android.apk.sha256
           sha256sum Klip-Android-armv7.apk > Klip-Android-armv7.apk.sha256
           ls -l Klip-Android*.apk
-          for f in Klip-Android.apk Klip-Android-armv7.apk; do
-            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$f" | head -3 || true
-          done
+          APKSIGNER="$(ls -1d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)"
+          if [ -n "$APKSIGNER" ]; then
+            for f in Klip-Android.apk Klip-Android-armv7.apk; do
+              "$APKSIGNER" verify --print-certs "$f" | head -3
+            done
+          fi
+          READELF="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name llvm-readelf 2>/dev/null | head -n 1)"
+          if [ -n "$READELF" ]; then
+            TMP_SO="$(mktemp -d)"
+            unzip -q -j Klip-Android.apk 'lib/arm64-v8a/libklip_android.so' -d "$TMP_SO"
+            "$READELF" -l "$TMP_SO/libklip_android.so" | awk '/LOAD/{print}' | tee "$TMP_SO/load.txt"
+            if ! grep -q '0x4000' "$TMP_SO/load.txt"; then
+              echo "::warning::arm64-v8a libklip_android.so LOAD segment alignment check did not show 0x4000"
+            fi
+            rm -rf "$TMP_SO"
+          fi
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4

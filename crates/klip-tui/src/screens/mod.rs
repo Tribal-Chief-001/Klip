@@ -62,6 +62,8 @@ pub fn paste(app: &mut AppState, text: &str, _fx: &mut Vec<Effect>) {
         Screen::Pair => pair::paste(app, text),
         Screen::Send => send::paste(app, text),
         Screen::Settings => settings::paste(app, text),
+        Screen::History => history::paste(app, text),
+        Screen::Log => log::paste(app, text),
         _ => {}
     }
 }
@@ -104,6 +106,7 @@ pub fn on_leave(app: &mut AppState, from: Screen, fx: &mut Vec<Effect>) {
         Screen::History => history::on_leave(app),
         Screen::Settings => settings::on_leave(app),
         Screen::Send => send::on_leave(app),
+        Screen::Log => log::on_leave(app),
         _ => {}
     }
 }

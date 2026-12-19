@@ -153,6 +153,15 @@ pub fn text_focus(app: &AppState) -> bool {
     app.history.filtering
 }
 
+pub fn paste(app: &mut AppState, text: &str) {
+    if app.history.filtering {
+        let one: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        app.history.filter.insert_str(&one);
+        app.history.selected = 0;
+        app.history.detail_scroll = 0;
+    }
+}
+
 pub fn scroll(app: &mut AppState, delta: i32) {
     let n = app.history.visible().len();
     let next =
@@ -178,7 +187,9 @@ pub fn key(app: &mut AppState, k: KeyEvent, fx: &mut Vec<Effect>) {
             app.history.selected = n.saturating_sub(1);
             app.history.detail_scroll = 0;
         }
-        KeyCode::PageDown => app.history.detail_scroll += 10,
+        KeyCode::PageDown => {
+            app.history.detail_scroll = app.history.detail_scroll.saturating_add(10)
+        }
         KeyCode::PageUp => app.history.detail_scroll = app.history.detail_scroll.saturating_sub(10),
         KeyCode::Char('/') => app.history.filtering = true,
         KeyCode::Esc if !app.history.filter.is_empty() => {
@@ -242,6 +253,16 @@ fn copy_back(app: &mut AppState, fx: &mut Vec<Effect>) {
 }
 
 fn resend(app: &mut AppState, fx: &mut Vec<Effect>) {
+    if !matches!(app.conn, Conn::Up) {
+        app.toast(
+            ToastKind::Warn,
+            "Klip is not running: start it first (Home, s)",
+        );
+        return;
+    }
+    if app.send.sending {
+        return;
+    }
     let Some(item) = app.history.selected_item() else {
         return;
     };
@@ -332,11 +353,15 @@ pub fn view(app: &AppState, theme: &Theme, f: &mut Frame, area: Rect) {
         .areas(area);
 
     let vis = app.history.visible();
+    let selected_item = vis
+        .get(app.history.selected)
+        .map(|&i| &app.history.items[i]);
     let title = if app.history.filter.is_empty() && !app.history.filtering {
         format!(" History ({}) ", app.history.items.len())
     } else {
+        let cursor = if app.history.filtering { "▎" } else { "" };
         format!(
-            " History · search “{}” ({}) ",
+            " History · search “{}{cursor}” ({}) ",
             one_line(&app.history.filter.text()),
             vis.len()
         )
@@ -403,7 +428,7 @@ pub fn view(app: &AppState, theme: &Theme, f: &mut Frame, area: Rect) {
         .border_style(theme.st_faint());
     let inner = block.inner(detail_area);
     f.render_widget(block, detail_area);
-    if let Some(item) = app.history.selected_item() {
+    if let Some(item) = selected_item {
         let head = format!(
             "{} · {} · {}",
             one_line(&item.origin_name),
@@ -427,9 +452,10 @@ pub fn view(app: &AppState, theme: &Theme, f: &mut Frame, area: Rect) {
     }
     if app.history.filtering {
         let x = list_area.x
-            + 2
-            + (" History · search “".chars().count() + width(&one_line(&app.history.filter.text())))
-                as u16;
+            + 1
+            + (" History · search “".chars().count()
+                + width(&one_line(&app.history.filter.text()))
+                + 1) as u16;
         if x < list_area.right() && list_area.height > 0 {
             f.set_cursor_position((x.min(list_area.right().saturating_sub(2)), list_area.y));
         }

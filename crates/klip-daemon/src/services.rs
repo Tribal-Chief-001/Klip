@@ -12,8 +12,9 @@ ExecStart=klip start --foreground
 Restart=on-failure
 RestartSec=3
 KillMode=process
-# Generous ceiling (the daemon uses a few tens of MB); a leak is stopped instead of eating the machine.
-MemoryMax=256M
+# Generous ceiling for large 36 Mpx image transcodes while still catching runaway leaks.
+MemoryHigh=384M
+MemoryMax=768M
 # Cheap hardening that works in the per-user manager without namespaces.
 NoNewPrivileges=yes
 LockPersonality=yes
@@ -39,20 +40,23 @@ pub const LAUNCHD_PLIST_TEMPLATE: &str = r#"<?xml version="1.0" encoding="UTF-8"
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>StandardOutPath</key>
-    <string>/tmp/klip.log</string>
+    <string>__LOG_DIR__/klip.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/klip.err</string>
+    <string>__LOG_DIR__/klip.err</string>
 </dict>
 </plist>
 "#;
 
 pub const WINDOWS_TASK_SCRIPT_TEMPLATE: &str = r#"# Klip Daemon Windows Task Scheduler Registration
-$Action = New-ScheduledTaskAction -Execute "__EXE_PATH__" -Argument "start --foreground"
-$Trigger = New-ScheduledTaskTrigger -AtLogOn
-$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-Register-ScheduledTask -TaskName "KlipDaemon" -Action $Action -Trigger $Trigger -Settings $Settings -Description "Klip Universal E2EE Universal Clipboard Synchronization Daemon" -Force
+$Action = New-ScheduledTaskAction -Execute '__EXE_PATH__' -Argument 'start --foreground'
+$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName "KlipDaemon" -Action $Action -Trigger $Trigger -Settings $Settings -Description "Klip End-to-End Encrypted Clipboard Synchronization Daemon" -Force
 Write-Host "✓ KlipDaemon Windows Task registered successfully."
 "#;
 
@@ -86,6 +90,10 @@ pub fn generate_systemd_unit_file(dest: &PathBuf) -> std::io::Result<()> {
     fs::write(dest, unit)
 }
 
+fn ps_single_quote(text: &str) -> String {
+    text.replace('\'', "''")
+}
+
 pub fn generate_launchd_plist_file(dest: &PathBuf) -> std::io::Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -93,10 +101,16 @@ pub fn generate_launchd_plist_file(dest: &PathBuf) -> std::io::Result<()> {
     let exe_path = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "klip".to_string());
-    let plist = LAUNCHD_PLIST_TEMPLATE.replace(
-        "<string>klip</string>",
-        &format!("<string>{}</string>", xml_escape(&exe_path)),
-    );
+    let log_dir = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Logs/Klip"))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let _ = fs::create_dir_all(&log_dir);
+    let plist = LAUNCHD_PLIST_TEMPLATE
+        .replace(
+            "<string>klip</string>",
+            &format!("<string>{}</string>", xml_escape(&exe_path)),
+        )
+        .replace("__LOG_DIR__", &xml_escape(&log_dir.to_string_lossy()));
     fs::write(dest, plist)
 }
 
@@ -107,7 +121,7 @@ pub fn generate_windows_service_script(dest: &PathBuf) -> std::io::Result<()> {
     let exe_path = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "klip.exe".to_string());
-    let script = WINDOWS_TASK_SCRIPT_TEMPLATE.replace("__EXE_PATH__", &exe_path);
+    let script = WINDOWS_TASK_SCRIPT_TEMPLATE.replace("__EXE_PATH__", &ps_single_quote(&exe_path));
     fs::write(dest, script)
 }
 
@@ -123,5 +137,15 @@ mod tests {
         );
         assert_eq!(systemd_exec("/a%b\"c"), "\"/a%%b\\\"c\"");
         assert_eq!(xml_escape("/a&b<c>"), "/a&amp;b&lt;c&gt;");
+        assert_eq!(
+            ps_single_quote("C:\\O'Brien\\klip.exe"),
+            "C:\\O''Brien\\klip.exe"
+        );
+        assert!(SYSTEMD_SERVICE_TEMPLATE.contains("MemoryMax=768M"));
+        assert!(LAUNCHD_PLIST_TEMPLATE.contains("<key>SuccessfulExit</key>"));
+        assert!(
+            WINDOWS_TASK_SCRIPT_TEMPLATE.contains("-ExecutionTimeLimit (New-TimeSpan -Seconds 0)")
+        );
+        assert!(WINDOWS_TASK_SCRIPT_TEMPLATE.contains("-User $env:USERNAME"));
     }
 }

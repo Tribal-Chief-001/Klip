@@ -6,17 +6,73 @@ use unicode_width::UnicodeWidthStr;
 
 const INNER: usize = 74;
 
+/// Strip ANSI escape sequences and C0/C1/BiDi control characters from untrusted peer/daemon text
+/// before printing it to a terminal.
+pub fn sanitize_terminal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI: parameter bytes 0x30..=0x3f, intermediate 0x20..=0x2f, final 0x40..=0x7e.
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                        if !(' '..='?').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC: terminated by BEL (\x07) or ST (\x1b\\).
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{0080}'..='\u{009F}'
+                    | '\u{061C}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// A rounded box whose rows are padded by *display* width, so emoji and CJK never break the border.
 struct Card {
     out: Vec<String>,
+    /// Lines whose interior should not be dimmed (e.g. high-contrast QR rows).
+    bright: Vec<bool>,
 }
 
 impl Card {
     fn new(title: &str) -> Self {
-        let head = format!("── {title} ");
+        let head = format!("── {} ", sanitize_terminal(title));
         let fill = INNER.saturating_sub(head.width());
         Self {
             out: vec![format!("╭{head}{}╮", "─".repeat(fill))],
+            bright: vec![false],
         }
     }
 
@@ -34,6 +90,14 @@ impl Card {
         };
         let pad = (INNER - 2).saturating_sub(shown.width());
         self.out.push(format!("│ {styled}{} │", " ".repeat(pad)));
+        self.bright.push(false);
+    }
+
+    fn row_bright(&mut self, text: &str) {
+        let shown = truncate_to_width(text, INNER - 2);
+        let pad = (INNER - 2).saturating_sub(shown.width());
+        self.out.push(format!("│ {shown}{} │", " ".repeat(pad)));
+        self.bright.push(true);
     }
 
     fn row(&mut self, text: &str) {
@@ -42,8 +106,13 @@ impl Card {
 
     fn finish(mut self) {
         self.out.push(format!("╰{}╯", "─".repeat(INNER)));
-        for line in &self.out {
-            println!("{}", line.dimmed());
+        self.bright.push(false);
+        for (line, bright) in self.out.iter().zip(self.bright.iter()) {
+            if *bright {
+                println!("{line}");
+            } else {
+                println!("{}", line.dimmed());
+            }
         }
     }
 }
@@ -90,8 +159,8 @@ pub fn print_status_card(info: &DaemonStatusInfo) {
         format!("● STATE    {state_styled}"),
     );
     push(
-        format!("● SYSTEM   {}", info.platform),
-        format!("● SYSTEM   {}", info.platform),
+        format!("● SYSTEM   {}", sanitize_terminal(&info.platform)),
+        format!("● SYSTEM   {}", sanitize_terminal(&info.platform)),
     );
     push(
         format!(
@@ -104,12 +173,12 @@ pub fn print_status_card(info: &DaemonStatusInfo) {
         ),
     );
     push(
-        format!("● NETWORK  {}", info.relay_mode),
-        format!("● NETWORK  {}", info.relay_mode),
+        format!("● NETWORK  {}", sanitize_terminal(&info.relay_mode)),
+        format!("● NETWORK  {}", sanitize_terminal(&info.relay_mode)),
     );
     push(
-        format!("● RELAY    {}", info.relay_state),
-        format!("● RELAY    {}", info.relay_state),
+        format!("● RELAY    {}", sanitize_terminal(&info.relay_state)),
+        format!("● RELAY    {}", sanitize_terminal(&info.relay_state)),
     );
     push(
         format!("● DEVICE   {}", info.node_id.fingerprint()),
@@ -125,24 +194,22 @@ pub fn print_status_card(info: &DaemonStatusInfo) {
         push(hint.to_string(), hint.dimmed().to_string());
     }
     for (i, peer) in info.peers.iter().enumerate() {
-        let branch = if i + 1 == info.peers.len() {
-            "└─"
-        } else {
-            "├─"
-        };
+        let is_last = i + 1 == info.peers.len();
+        let branch = if is_last { "└─" } else { "├─" };
         let (dot, state) = if peer.is_online {
             ("🟢", "connected")
         } else {
             ("⚪", "not connected")
         };
+        let name = sanitize_terminal(&peer.name);
         let line = format!(
-            "  {branch} {dot} {}  [{}]  {state}",
-            peer.name,
+            "  {branch} {dot} {name}  [{}]  {state}",
             peer.node_id.fingerprint()
         );
         push(line.clone(), line);
         if let Some(err) = &peer.last_error {
-            let e = format!("  │    last send failed: {err}");
+            let lead = if is_last { "      " } else { "  │   " };
+            let e = format!("{lead} last send failed: {}", sanitize_terminal(err));
             push(e.clone(), e.red().to_string());
         }
     }
@@ -150,7 +217,7 @@ pub fn print_status_card(info: &DaemonStatusInfo) {
     let last = match info.last_sync_time_secs_ago {
         Some(secs) => format!(
             "Last sync  {secs}s ago · \"{}\" ({} B)",
-            info.last_clip_preview.as_deref().unwrap_or(""),
+            sanitize_terminal(info.last_clip_preview.as_deref().unwrap_or("")),
             info.last_clip_size_bytes
         ),
         None => "Last sync  never".to_string(),
@@ -174,16 +241,13 @@ pub fn print_pair_card(ticket: &str, host_fingerprint: &str, expires_in_secs: u6
             .quiet_zone(true)
             .build();
         for line in qr.lines() {
-            // centre the QR inside the card
+            // centre the QR inside the card without dimming it
             let pad = (INNER - 2).saturating_sub(line.width()) / 2;
-            card.row(&format!("{}{line}", " ".repeat(pad)));
+            card.row_bright(&format!("{}{line}", " ".repeat(pad)));
         }
     }
     card.blank();
-    card.row_styled(
-        "Ticket (single use):",
-        &"Ticket (single use):".bold().to_string(),
-    );
+    card.row_styled("Ticket:", &"Ticket:".bold().to_string());
     for chunk in wrap_chars(ticket, INNER - 6) {
         card.row_styled(&format!("  {chunk}"), &format!("  {}", chunk.cyan()));
     }
@@ -203,8 +267,8 @@ pub fn print_pair_request(p: &PendingPairInfo) {
     println!(
         "{} {} wants to pair   {}",
         "🔔".bold(),
-        p.device_name.bold().cyan(),
-        format!("[{}]", p.fingerprint).dimmed()
+        sanitize_terminal(&p.device_name).bold().cyan(),
+        format!("[{}]", sanitize_terminal(&p.fingerprint)).dimmed()
     );
 }
 
@@ -223,13 +287,13 @@ pub fn print_history(items: &[HistoryItem]) {
         let head = format!(
             "#{:<2} {tag}  from {}  ({} B)",
             i + 1,
-            item.origin_name,
+            sanitize_terminal(&item.origin_name),
             item.size_bytes
         );
         card.row(&head);
         card.row(&format!(
             "    {}",
-            item.content_preview.replace('\n', " ⏎ ")
+            sanitize_terminal(&item.content_preview.replace('\n', " ⏎ "))
         ));
     }
     card.finish();

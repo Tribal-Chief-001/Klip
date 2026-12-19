@@ -14,16 +14,24 @@ use tokio::sync::watch;
 const MAX_NAME_BYTES: usize = 200;
 /// Names Windows treats as devices; harmless elsewhere, so they are avoided on every OS (a file made
 /// on Linux must still be usable when it is copied to a Windows machine).
-const RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+const RESERVED: [&str; 24] = [
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
+    "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+    "LPT9",
 ];
 
 fn is_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{200B}'..='\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{E0001}'..='\u{E007F}'
     )
 }
 
@@ -40,10 +48,17 @@ pub fn sanitize_file_name(raw: &str) -> String {
         .filter(|c| !c.is_control() && !is_format_char(*c))
         .map(|c| if ":*?\"<>|".contains(c) { '_' } else { c })
         .collect();
-    let trimmed = cleaned
-        .trim()
-        .trim_start_matches('.')
-        .trim_end_matches(['.', ' ']);
+    let mut trimmed = cleaned.as_str();
+    loop {
+        let next = trimmed
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches(['.', ' ']);
+        if next.len() == trimmed.len() {
+            break;
+        }
+        trimmed = next;
+    }
     let stem = trimmed.split('.').next().unwrap_or("");
     let mut name = if RESERVED
         .iter()
@@ -64,7 +79,26 @@ pub fn sanitize_file_name(raw: &str) -> String {
             }
             end = i + c.len_utf8();
         }
-        name = format!("{}{ext}", stem[..end].trim_end_matches(['.', ' ']));
+        let trunc_stem = stem[..end].trim().trim_end_matches(['.', ' ']);
+        name = if trunc_stem.is_empty() {
+            ext.trim_start_matches('.').to_string()
+        } else {
+            format!("{trunc_stem}{ext}")
+        };
+        // Re-apply leading dot/space trimming and reserved check after truncation.
+        let re_trimmed = name
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches(['.', ' ']);
+        let re_stem = re_trimmed.split('.').next().unwrap_or("");
+        name = if RESERVED
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(re_stem.trim_end()))
+        {
+            format!("_{re_trimmed}")
+        } else {
+            re_trimmed.to_string()
+        };
     }
     if name.is_empty() {
         "file".to_string()
@@ -216,7 +250,29 @@ pub fn resume_key(name: &str, size: u64, mtime_ns: u128, head: &[u8]) -> [u8; 32
 static IN_USE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn release(path: &Path) {
-    IN_USE.lock().unwrap().retain(|p| p != path);
+    IN_USE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|p| p != path);
+}
+
+fn is_in_use(path: &Path) -> bool {
+    IN_USE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|p| p == path)
+}
+
+/// RAII guard that releases a keyed partial path from `IN_USE` even on task cancel or panic.
+struct InUseGuard(Option<PathBuf>);
+
+impl Drop for InUseGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            release(&path);
+        }
+    }
 }
 
 /// The partials kept for a later resume, oldest first: at most 8 per device and 32 in all; going over removes the
@@ -246,12 +302,15 @@ impl KeptIndex {
             let _ = fs::remove_file(&path);
             return;
         }
-        let mut items = self.items.lock().unwrap();
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         items.retain(|(p, _)| p != &path);
         items.push((path, device.clone()));
         while items.iter().filter(|(_, d)| *d == device).count() > MAX_KEPT_PER_DEVICE {
-            let i = items.iter().position(|(_, d)| *d == device).unwrap();
-            let _ = fs::remove_file(items.remove(i).0);
+            if let Some(i) = items.iter().position(|(_, d)| *d == device) {
+                let _ = fs::remove_file(items.remove(i).0);
+            } else {
+                break;
+            }
         }
         while items.len() > MAX_KEPT_TOTAL {
             let _ = fs::remove_file(items.remove(0).0);
@@ -268,23 +327,29 @@ impl KeptIndex {
     }
 
     pub fn forget(&self, path: &Path) {
-        self.items.lock().unwrap().retain(|(p, _)| p != path);
+        self.items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(p, _)| p != path);
     }
 
     /// Delete every partial kept for this device (it was unpaired: nothing of it stays on this one).
     pub fn forget_device(&self, device: &[u8]) {
-        self.items.lock().unwrap().retain(|(path, d)| {
-            if d == device {
-                let _ = fs::remove_file(path);
-            }
-            d != device
-        });
+        self.items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(path, d)| {
+                if d == device {
+                    let _ = fs::remove_file(path);
+                }
+                d != device
+            });
     }
 }
 
 /// `KeptIndex::forget_device` on the index the receiver uses.
 pub fn forget_kept_partials_of(node: NodeId) {
-    KEPT.forget_device(node.fingerprint().as_bytes());
+    KEPT.forget_device(node.to_hex().as_bytes());
 }
 
 impl Default for KeptIndex {
@@ -324,6 +389,8 @@ pub struct PartialFile {
     dir: PathBuf,
     /// Opened by resume key: it is in the in-use set and may be kept after a failure.
     keyed: bool,
+    /// Automatically releases `path` from `IN_USE` even if dropped/cancelled mid-async.
+    _in_use: Option<InUseGuard>,
 }
 
 #[cfg(windows)]
@@ -376,6 +443,7 @@ impl PartialFile {
         let file = private_options().open(&path)?;
         Ok(Self {
             keyed: false,
+            _in_use: None,
             file: tokio::fs::File::from_std(file),
             path,
             dir: dir.to_path_buf(),
@@ -387,8 +455,8 @@ impl PartialFile {
     pub async fn open_keyed(dir: &Path, device: &[u8], key: &[u8; 32]) -> io::Result<(Self, u64)> {
         ensure_dir(dir)?;
         let path = keyed_path(dir, device, key);
-        {
-            let mut used = IN_USE.lock().unwrap();
+        let guard = {
+            let mut used = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
             if used.contains(&path) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -396,8 +464,16 @@ impl PartialFile {
                 ));
             }
             used.push(path.clone());
-        }
+            InUseGuard(Some(path.clone()))
+        };
         let opened = (|| {
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if !meta.file_type().is_file() {
+                    return Err(io::Error::other(
+                        "refusing to open a symlink or special file as a partial download",
+                    ));
+                }
+            }
             let mut options = OpenOptions::new();
             options.read(true).write(true).create(true).truncate(false);
             #[cfg(unix)]
@@ -406,8 +482,11 @@ impl PartialFile {
                 options.mode(0o600);
             }
             let file = options.open(&path)?;
-            let len = file.metadata()?.len();
-            Ok::<_, io::Error>((file, len))
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(io::Error::other("partial download is not a regular file"));
+            }
+            Ok::<_, io::Error>((file, meta.len()))
         })();
         match opened {
             Ok((file, len)) => {
@@ -418,14 +497,12 @@ impl PartialFile {
                         path,
                         dir: dir.to_path_buf(),
                         keyed: true,
+                        _in_use: Some(guard),
                     },
                     len,
                 ))
             }
-            Err(e) => {
-                release(&path);
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 
@@ -467,6 +544,7 @@ impl PartialFile {
             mut file,
             path,
             keyed,
+            _in_use,
             ..
         } = self;
         // Writes still queued must reach the disk first, or the kept part is shorter than what arrived.
@@ -478,9 +556,7 @@ impl PartialFile {
         } else {
             let _ = fs::remove_file(&path);
         }
-        if keyed {
-            release(&path);
-        }
+        drop(_in_use);
     }
 
     pub fn file(&mut self) -> &mut tokio::fs::File {
@@ -502,28 +578,47 @@ impl PartialFile {
             file,
             path,
             dir,
-            keyed,
+            keyed: _,
+            _in_use,
         } = self;
         let dir = into.map_or(dir, Path::to_path_buf);
+        let safe_name = sanitize_file_name(wanted_name);
         let made_permanent = async {
             file.sync_all().await?;
             drop(file);
-            let (placeholder, target) = unique_path(&dir, &sanitize_file_name(wanted_name))?;
+            let (placeholder, target) = tokio::task::spawn_blocking({
+                let dir = dir.clone();
+                move || unique_path(&dir, &safe_name)
+            })
+            .await
+            .map_err(io::Error::other)??;
             drop(placeholder);
             // The placeholder is ours (made by create_new), so renaming over it replaces nothing of the person's.
             // On Windows a virus scanner or the indexer may hold the file for a moment: try again a few times.
             match rename_retrying(|| fs::rename(&path, &target), RENAME_RETRY_DELAYS).await {
                 Ok(()) => Ok(target),
-                Err(e) if is_cross_device_error(&e) => match fs::copy(&path, &target) {
-                    Ok(_) => {
-                        let _ = fs::remove_file(&path);
-                        Ok(target)
-                    }
-                    Err(copy_err) => {
+                Err(e) if is_cross_device_error(&e) => {
+                    let src = path.clone();
+                    let dst = target.clone();
+                    let copied = tokio::task::spawn_blocking(move || -> io::Result<PathBuf> {
+                        let mut input = fs::File::open(&src)?;
+                        let mut output = fs::OpenOptions::new()
+                            .write(true)
+                            .truncate(true)
+                            .open(&dst)?;
+                        io::copy(&mut input, &mut output)?;
+                        output.sync_all()?;
+                        drop(output);
+                        let _ = fs::remove_file(&src);
+                        Ok(dst)
+                    })
+                    .await
+                    .map_err(io::Error::other)?;
+                    if copied.is_err() {
                         let _ = fs::remove_file(&target);
-                        Err(copy_err)
                     }
-                },
+                    copied
+                }
                 Err(e) => {
                     let _ = fs::remove_file(&target);
                     Err(e)
@@ -531,30 +626,27 @@ impl PartialFile {
             }
         }
         .await;
-        if made_permanent.is_err() {
-            let _ = fs::remove_file(&path);
-        }
-        if keyed {
-            release(&path);
-        }
+        // Keep the verified partial on disk if rename/copy failed so the user does not lose gigabytes.
+        drop(_in_use);
         made_permanent
     }
 
     /// Throw the partial file away.
     pub async fn discard(self) {
         let Self {
-            file, path, keyed, ..
+            file,
+            path,
+            _in_use,
+            ..
         } = self;
         drop(file);
         let _ = fs::remove_file(&path);
-        if keyed {
-            release(&path);
-        }
+        drop(_in_use);
     }
 }
 
 /// Remove `.klip-<32 hex>.part` files older than `older_than` (a transfer that died with the daemon).
-/// Only regular files with exactly that name are touched.
+/// Only inactive regular files with exactly that name are touched.
 pub fn sweep_partials(dir: &Path, older_than: Duration) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -571,6 +663,10 @@ pub fn sweep_partials(dir: &Path, older_than: Duration) {
         if !looks_ours || !is_file {
             continue;
         }
+        let path = entry.path();
+        if is_in_use(&path) {
+            continue;
+        }
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -578,7 +674,8 @@ pub fn sweep_partials(dir: &Path, older_than: Duration) {
             .and_then(|m| now.duration_since(m).ok())
             .is_some_and(|age| age > older_than);
         if old {
-            let _ = fs::remove_file(entry.path());
+            KEPT.forget(&path);
+            let _ = fs::remove_file(&path);
         }
     }
 }
@@ -902,17 +999,109 @@ impl TransferRegistry {
             .count()
     }
 
-    /// In-flight bytes committed to running incoming transfers that have not yet arrived on disk.
-    pub fn active_incoming_bytes(&self) -> u64 {
+    /// In-flight bytes committed to running incoming transfers that have not yet arrived on disk,
+    /// weighted by `space_factor` (e.g. 2 on Android where staged files are copied to shared storage).
+    pub fn active_incoming_bytes_weighted(&self, space_factor: u64) -> u64 {
         self.entries
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|e| {
                 e.info.direction == TransferDirection::Receiving && is_running(e.info.state)
             })
-            .map(|e| e.info.size.saturating_sub(e.info.done))
+            .map(|e| {
+                let staged_left = e.info.size.saturating_sub(e.info.done);
+                let copy_need = e.info.size.saturating_mul(space_factor.saturating_sub(1));
+                staged_left.saturating_add(copy_need)
+            })
             .sum()
+    }
+
+    pub fn active_incoming_bytes(&self) -> u64 {
+        self.active_incoming_bytes_weighted(1)
+    }
+
+    /// Atomically validate policy + concurrency + free disk space AND reserve an incoming entry
+    /// in a single lock acquisition so concurrent transfers cannot bypass limits (TOCTOU).
+    #[allow(clippy::too_many_arguments)]
+    fn try_reserve_incoming(
+        &self,
+        peer: &str,
+        node: Option<NodeId>,
+        id: [u8; 16],
+        name: &str,
+        size: u64,
+        have: u64,
+        free: u64,
+        policy: &FilePolicy,
+    ) -> Result<CancelToken, (RejectCode, String)> {
+        let (cancel, token) = watch::channel(false);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let incoming = |e: &&Entry| {
+            e.info.direction == TransferDirection::Receiving && is_running(e.info.state)
+        };
+        let total = entries.iter().filter(incoming).count();
+        let per_peer = entries
+            .iter()
+            .filter(incoming)
+            .filter(|e| match (e.node, node) {
+                (Some(en), Some(nn)) => en == nn,
+                _ => e.info.peer == peer,
+            })
+            .count();
+        if total >= policy.max_incoming || per_peer >= policy.max_incoming_per_peer {
+            return Err((
+                RejectCode::Busy,
+                "this device is already receiving other files; try again in a moment".into(),
+            ));
+        }
+        let committed: u64 = entries
+            .iter()
+            .filter(incoming)
+            .map(|e| {
+                let staged_left = e.info.size.saturating_sub(e.info.done);
+                let copy_need = e
+                    .info
+                    .size
+                    .saturating_mul(policy.space_factor.saturating_sub(1));
+                staged_left.saturating_add(copy_need)
+            })
+            .sum();
+        let effective_free = free.saturating_sub(committed);
+        // On Android (`space_factor = 2`), resuming needs `(size - have)` to finish staging plus
+        // `size` to copy into shared storage: `factor * size - have`.
+        let needed = size
+            .saturating_mul(policy.space_factor)
+            .saturating_sub(have)
+            .saturating_add(policy.reserve_bytes);
+        if effective_free < needed {
+            return Err((
+                RejectCode::NoSpace,
+                "this device does not have enough free space for the file".to_string(),
+            ));
+        }
+        entries.push(Entry {
+            info: TransferInfo {
+                id,
+                peer: peer.to_string(),
+                direction: TransferDirection::Receiving,
+                name: name.to_string(),
+                size,
+                done: 0,
+                state: TransferState::Active,
+                error: None,
+                saved_to: None,
+                started_ms: now_ms(),
+                finished_ms: None,
+            },
+            cancel,
+            node,
+            committing: false,
+        });
+        Self::trim(&mut entries);
+        drop(entries);
+        self.changed();
+        Ok(CancelToken(token))
     }
 
     fn trim(entries: &mut Vec<Entry>) {
@@ -945,6 +1134,7 @@ pub fn human_size(bytes: u64) -> String {
 }
 
 /// Why a file is not accepted, if it is not: checked before a single byte is read.
+#[cfg(test)]
 fn refusal(
     header: &FileHeader,
     have: u64,
@@ -1050,14 +1240,51 @@ where
         .map(|h| h.resume_key)
         .filter(|k| *k != [0u8; 32]);
     let device: Vec<u8> = node
-        .map(|n| n.fingerprint().into_bytes())
+        .map(|n| n.to_hex().into_bytes())
         .unwrap_or_else(|| peer.as_bytes().to_vec());
-    let have = key.map_or(0, |k| kept_len(&policy.dir, &device, &k));
-    if let Some((code, text)) = refusal(&header, have.min(header.size), peer, policy, reg) {
-        let (code, text) = refuse(code, text);
+    let have = key
+        .map_or(0, |k| kept_len(&policy.dir, &device, &k))
+        .min(header.size);
+    if !policy.accept {
+        let (code, text) = refuse(
+            RejectCode::Disabled,
+            "this device is not accepting files".into(),
+        );
         incoming.reject(code, &text).await;
         return Err(FileError::Rejected { code, text });
     }
+    if header.size > policy.max_bytes {
+        let (code, text) = refuse(
+            RejectCode::TooLarge,
+            format!(
+                "the file is {} but this device accepts at most {}",
+                human_size(header.size),
+                human_size(policy.max_bytes)
+            ),
+        );
+        incoming.reject(code, &text).await;
+        return Err(FileError::Rejected { code, text });
+    }
+    let free = match free_space(&policy.dir) {
+        Ok(f) => f,
+        Err(e) => {
+            let (code, text) = refuse(
+                RejectCode::Other,
+                format!("cannot check the free space: {e}"),
+            );
+            incoming.reject(code, &text).await;
+            return Err(FileError::Rejected { code, text });
+        }
+    };
+    let mut cancel =
+        match reg.try_reserve_incoming(peer, node, id, &name, header.size, have, free, policy) {
+            Ok(tok) => tok,
+            Err((code, text)) => {
+                let (code, text) = refuse(code, text);
+                incoming.reject(code, &text).await;
+                return Err(FileError::Rejected { code, text });
+            }
+        };
     let opened = match key {
         Some(k) => PartialFile::open_keyed(&policy.dir, &device, &k).await,
         None => PartialFile::create(&policy.dir, id).map(|part| (part, 0)),
@@ -1070,40 +1297,33 @@ where
             } else {
                 RejectCode::Other
             };
-            let (code, text) = refuse(code, format!("this device cannot save the file: {e}"));
+            let text = format!("this device cannot save the file: {e}");
+            reg.finish(id, TransferState::Failed, Some(text.clone()), None);
             incoming.reject(code, &text).await;
             return Err(FileError::Rejected { code, text });
         }
     };
-    let Some(mut cancel) = reg.begin_incoming(
-        peer,
-        id,
-        &name,
-        header.size,
-        policy.max_incoming,
-        policy.max_incoming_per_peer,
-    ) else {
-        // The kept part is not to blame for this refusal: leave what it holds for the next try.
-        part.keep(device.clone()).await;
-        let (code, text) = refuse(
-            RejectCode::Busy,
-            "this device is already receiving other files; try again in a moment".into(),
-        );
-        incoming.reject(code, &text).await;
-        return Err(FileError::Rejected { code, text });
-    };
-    if let Some(node) = node {
-        reg.tag_node(id, node);
-    }
     // A file of a folder send goes into that send's new top folder, in the folders it came from.
     let place = incoming.v2().and_then(|h| h.folder.clone());
     let mut target_dir: Option<PathBuf> = None;
     if let Some(place) = &place {
-        let made = reg
+        let top = match reg
             .batches
             .dir(&device, place.batch, &place.top, &policy.dir)
-            .and_then(|top| crate::folders::place_in_folder(&top, &place.rel));
-        match made {
+        {
+            Ok(top) => top,
+            Err(e) => {
+                part.keep(device.clone()).await;
+                let text = format!("this device cannot save the folder: {e}");
+                reg.finish(id, TransferState::Failed, Some(text.clone()), None);
+                incoming.reject(RejectCode::Other, &text).await;
+                return Err(FileError::Rejected {
+                    code: RejectCode::Other,
+                    text,
+                });
+            }
+        };
+        match crate::folders::place_in_folder(&top, &place.rel) {
             Ok(dir) => target_dir = Some(dir),
             Err(e) => {
                 part.keep(device.clone()).await;
@@ -1122,13 +1342,37 @@ where
     // part is thrown away and the file is received from the start.
     let kept_path = part.path().to_path_buf();
     if offset > header.size {
+        if let Err(e) = part.restart().await {
+            part.discard().await;
+            if let Some(place) = &place {
+                reg.batches.failed(&device, place.batch);
+            }
+            let text = format!("this device cannot restart the file: {e}");
+            reg.finish(id, TransferState::Failed, Some(text.clone()), None);
+            incoming.reject(RejectCode::Other, &text).await;
+            return Err(FileError::Rejected {
+                code: RejectCode::Other,
+                text,
+            });
+        }
         offset = 0;
-        let _ = part.restart().await;
     } else if offset > 0 {
         use tokio::io::AsyncSeekExt;
         if part.file().seek(io::SeekFrom::Start(offset)).await.is_err() {
+            if let Err(e) = part.restart().await {
+                part.discard().await;
+                if let Some(place) = &place {
+                    reg.batches.failed(&device, place.batch);
+                }
+                let text = format!("this device cannot restart the file: {e}");
+                reg.finish(id, TransferState::Failed, Some(text.clone()), None);
+                incoming.reject(RejectCode::Other, &text).await;
+                return Err(FileError::Rejected {
+                    code: RejectCode::Other,
+                    text,
+                });
+            }
             offset = 0;
-            let _ = part.restart().await;
         } else {
             reg.progress(id, offset);
         }
@@ -1154,9 +1398,17 @@ where
     };
     // A cancel that came in after the last byte but before the rename still wins; after this the file is
     // being made permanent and `cancel` says so.
-    // The folders of a folder send may have been removed since the last file (by the app that moves received
-    // files away): make them again, they are already checked names.
+    // Re-create missing folder dirs only if not replaced with a symlink.
     if let Some(dir) = &target_dir {
+        if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            part.discard().await;
+            if let Some(place) = &place {
+                reg.batches.failed(&device, place.batch);
+            }
+            let text = "a link replaced the target folder".to_string();
+            reg.finish(id, TransferState::Failed, Some(text.clone()), None);
+            return Err(FileError::Io(text));
+        }
         let _ = fs::create_dir_all(dir);
     }
     let outcome = match outcome {
@@ -1183,6 +1435,9 @@ where
             }
             Err(e) => {
                 received.bad("the file could not be saved").await;
+                if let Some(place) = &place {
+                    reg.batches.failed(&device, place.batch);
+                }
                 reg.finish(
                     id,
                     TransferState::Failed,
@@ -1269,6 +1524,14 @@ impl PreparedFile {
             serial,
         })
     }
+
+    pub fn take_serial(&mut self) -> Option<std::sync::Arc<tokio::sync::Mutex<()>>> {
+        self.serial.take()
+    }
+
+    pub fn restore_serial(&mut self, serial: Option<std::sync::Arc<tokio::sync::Mutex<()>>>) {
+        self.serial = serial;
+    }
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> u128 {
@@ -1327,7 +1590,7 @@ where
     let mut resumed = 0u64;
     let serial = prepared.serial.clone();
     let (name, size, mtime) = (prepared.name.clone(), prepared.size, prepared.mtime_ns);
-    let mut progress = |n| reg.progress(id, base + n);
+    let mut progress = |n: u64| reg.progress(id, base.saturating_add(n));
     let result = tokio::select! {
         r = async {
             // Take our turn on a file shared with other sends, then start from its beginning.

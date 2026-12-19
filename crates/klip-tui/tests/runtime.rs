@@ -153,7 +153,7 @@ async fn pairing_through_the_screen_shows_the_code_asks_before_linking_and_confi
     assert!(h.wait_for("ACTIVE", 3000).await);
     h.text("3");
     assert!(h.wait_for("klip1TESTTICKET", 3000).await, "{}", h.screen());
-    assert!(h.screen().contains("Ticket (single use):"));
+    assert!(h.screen().contains("Ticket:"));
     fake.with(|s| {
         s.poll.pending = Some(PendingPairInfo {
             device_name: "Pixel 8".into(),
@@ -446,6 +446,7 @@ async fn the_log_is_readable_while_the_daemon_is_stopped() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn editing_a_setting_and_saving_writes_a_valid_private_file() {
     use std::os::unix::fs::PermissionsExt;

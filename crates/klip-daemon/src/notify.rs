@@ -19,16 +19,24 @@ fn body(name: &str, gone: Duration) -> String {
 }
 
 /// `--` comes first so a device name starting with `-` can never be read as an option.
-#[allow(dead_code)]
-fn args(name: &str, gone: Duration) -> Vec<String> {
+#[cfg(any(target_os = "linux", test))]
+fn linux_notify_args(title: &str, body_text: &str) -> Vec<String> {
     vec![
         "--app-name=Klip".into(),
         "--expire-time=10000".into(),
         "--".into(),
-        "Klip".into(),
-        escape_markup(&body(name, gone)),
+        escape_markup(title),
+        escape_markup(body_text),
     ]
 }
+
+#[cfg(test)]
+fn args(name: &str, gone: Duration) -> Vec<String> {
+    linux_notify_args("Klip", &body(name, gone))
+}
+
+const MAX_ACTIVE_NOTIFIERS: usize = 4;
+static ACTIVE_NOTIFIERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Start the notifier and enforce a strict timeout so a hung child process (e.g. D-Bus or PowerShell)
 /// is always terminated and reaped.
@@ -37,6 +45,11 @@ fn run(program: &str, args: &[String]) {
 }
 
 fn run_with_timeout(program: &str, args: &[String], timeout: Duration) {
+    let prev = ACTIVE_NOTIFIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if prev >= MAX_ACTIVE_NOTIFIERS {
+        ACTIVE_NOTIFIERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -50,28 +63,34 @@ fn run_with_timeout(program: &str, args: &[String], timeout: Duration) {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    if let Ok(mut child) = cmd.spawn() {
-        std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_status)) => break,
-                    Ok(None) => {
-                        if start.elapsed() >= timeout {
+    match cmd.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let start = std::time::Instant::now();
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_status)) => break,
+                        Ok(None) => {
+                            if start.elapsed() >= timeout {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(_) => {
                             let _ = child.kill();
                             let _ = child.wait();
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
                     }
                 }
-            }
-        });
+                ACTIVE_NOTIFIERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+        Err(_) => {
+            ACTIVE_NOTIFIERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -133,32 +152,36 @@ fn build_windows_toast_encoded_command(title: &str, body_text: &str) -> String {
 pub fn send_native_notification(title: &str, body_text: &str) {
     #[cfg(target_os = "linux")]
     {
-        run(
-            "notify-send",
-            &[
-                "--app-name=Klip".to_string(),
-                "--expire-time=10000".to_string(),
-                "--".to_string(),
-                title.to_string(),
-                escape_markup(body_text),
-            ],
-        );
+        run("notify-send", &linux_notify_args(title, body_text));
     }
     #[cfg(target_os = "macos")]
     {
-        let escaped_body = body_text.replace('\\', "\\\\").replace('"', "\\\"");
-        let escaped_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+        let escape_as = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\r', " ")
+                .replace('\n', " ")
+        };
         let script = format!(
             "display notification \"{}\" with title \"{}\"",
-            escaped_body, escaped_title
+            escape_as(body_text),
+            escape_as(title)
         );
         run("osascript", &["-e".to_string(), script]);
     }
     #[cfg(target_os = "windows")]
     {
         let encoded_cmd = build_windows_toast_encoded_command(title, body_text);
+        let ps_exe = std::env::var_os("SystemRoot")
+            .map(|r| {
+                std::path::PathBuf::from(r)
+                    .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_else(|| "powershell.exe".to_string());
         run(
-            "powershell",
+            &ps_exe,
             &[
                 "-ExecutionPolicy".to_string(),
                 "Bypass".to_string(),
@@ -297,6 +320,26 @@ mod tests {
 
     #[test]
     fn child_process_timeout_cleans_up_hanging_command() {
+        #[cfg(unix)]
+        {
+            let before = ACTIVE_NOTIFIERS.load(std::sync::atomic::Ordering::Relaxed);
+            run_with_timeout(
+                "sh",
+                &["-c".to_string(), "sleep 5".to_string()],
+                Duration::from_millis(100),
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while ACTIVE_NOTIFIERS.load(std::sync::atomic::Ordering::Relaxed) > before
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert_eq!(
+                ACTIVE_NOTIFIERS.load(std::sync::atomic::Ordering::Relaxed),
+                before,
+                "hanging child must be killed and reaped"
+            );
+        }
         run_with_timeout("klip-no-such-program-xyz", &[], Duration::from_millis(50));
     }
 }

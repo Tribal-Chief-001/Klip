@@ -595,7 +595,19 @@ mod compat {
             let bytes = serialize_ipc_msg(&r).unwrap();
             assert_eq!(deserialize_ipc_msg::<IpcResponse>(&bytes).unwrap(), r);
         }
+        assert_eq!(
+            req(&IpcRequest::CopyClip { text: "hi".into() }),
+            [23, 2, b'h', b'i']
+        );
         assert_eq!(req(&IpcRequest::PasteClip), [24]);
+        let clip_resp = IpcResponse::ClipboardContent {
+            content_type: "text/plain".into(),
+            data: b"hi".to_vec(),
+        };
+        assert_eq!(
+            deserialize_ipc_msg::<IpcResponse>(&serialize_ipc_msg(&clip_resp).unwrap()).unwrap(),
+            clip_resp
+        );
         assert_eq!(CAP_FILE_TRANSFER, "file_transfer");
         assert_eq!(CAP_FILE_FOLDERS, "file_folders");
         assert_eq!(CAP_CLI_PIPING, "cli_piping");

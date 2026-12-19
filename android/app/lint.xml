@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- UniFFI-generated bindings feature runtime reflection fallbacks for java.lang.ref.Cleaner
+         which trigger false-positive NewApi warnings on minSdk 26. Scope suppression strictly there. -->
+    <issue id="NewApi">
+        <ignore path="**/uniffi/**" />
+    </issue>
+</lint>

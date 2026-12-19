@@ -85,12 +85,21 @@ impl ClipboardDriver for MemoryClipboardDriver {
     }
 
     fn write_clip(&self, content_type: &ClipContentType, data: &[u8]) -> Result<(), PlatformError> {
+        self.write_clip_flagged(content_type, data, false)
+    }
+
+    fn write_clip_flagged(
+        &self,
+        content_type: &ClipContentType,
+        data: &[u8],
+        _sensitive: bool,
+    ) -> Result<(), PlatformError> {
         if self.fail_writes.load(Ordering::SeqCst) {
             return Err(PlatformError::ClipboardBusy);
         }
         let fingerprint = compute_fingerprint(data, &self.local_node);
         self.echo_shield.record_injection(fingerprint);
-        *self.clip.lock().unwrap() = Some(CapturedClip {
+        *self.clip.lock().unwrap_or_else(|e| e.into_inner()) = Some(CapturedClip {
             content_type: content_type.clone(),
             data: data.to_vec(),
             fingerprint,

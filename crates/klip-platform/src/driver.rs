@@ -63,34 +63,43 @@ pub struct RawImageSignature {
     pub hash: [u8; 32],
 }
 
+#[derive(Default)]
+struct EchoState {
+    last_injected_fingerprint: Option<[u8; 32]>,
+    last_read_fingerprint: Option<[u8; 32]>,
+    last_injected_raw_image: Option<RawImageSignature>,
+    last_read_raw_image: Option<RawImageSignature>,
+}
+
 /// Echo Shield: Caches the fingerprint of the last clip injected by Klip
 /// and the last clip read from the host clipboard to prevent:
 /// 1. Polling storms (reading identical unmodified clipboard content every 100ms)
 /// 2. Local clipboard echo feedback loops (re-broadcasting clips injected by Klip).
 /// 3. Raw image deflate/compression thrash on 100ms polling ticks.
+///
+/// All state sits behind a single `Mutex<EchoState>` so there is zero lock-ordering
+/// (AB-BA deadlock) hazard and no torn reads across text/image state.
 pub struct EchoShield {
-    last_injected_fingerprint: Mutex<Option<[u8; 32]>>,
-    last_read_fingerprint: Mutex<Option<[u8; 32]>>,
-    last_injected_raw_image: Mutex<Option<RawImageSignature>>,
-    last_read_raw_image: Mutex<Option<RawImageSignature>>,
+    state: Mutex<EchoState>,
+}
+
+fn lock_state(m: &Mutex<EchoState>) -> std::sync::MutexGuard<'_, EchoState> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl EchoShield {
     pub fn new() -> Self {
         Self {
-            last_injected_fingerprint: Mutex::new(None),
-            last_read_fingerprint: Mutex::new(None),
-            last_injected_raw_image: Mutex::new(None),
-            last_read_raw_image: Mutex::new(None),
+            state: Mutex::new(EchoState::default()),
         }
     }
 
     /// Record baseline content on driver initialization to avoid blasting pre-existing clipboard.
     pub fn init_baseline(&self, fingerprint: [u8; 32]) {
-        let mut read = self.last_read_fingerprint.lock().unwrap();
-        *read = Some(fingerprint);
-        *self.last_read_raw_image.lock().unwrap() = None;
-        *self.last_injected_raw_image.lock().unwrap() = None;
+        let mut s = lock_state(&self.state);
+        s.last_read_fingerprint = Some(fingerprint);
+        s.last_read_raw_image = None;
+        s.last_injected_raw_image = None;
     }
 
     /// Fast check if raw image dimensions and content match the previously read or injected image.
@@ -103,24 +112,16 @@ impl EchoShield {
             hash,
         };
 
-        let mut read_guard = self.last_read_raw_image.lock().unwrap();
-        let inj_guard = self.last_injected_raw_image.lock().unwrap();
-
+        let mut s = lock_state(&self.state);
         // 1. If identical to last read image, suppress poll storm
-        if let Some(last_read) = *read_guard {
-            if last_read == sig {
-                return true;
-            }
+        if s.last_read_raw_image == Some(sig) {
+            return true;
         }
-
         // 2. If identical to last injected image, suppress echo
-        if let Some(last_inj) = *inj_guard {
-            if last_inj == sig {
-                *read_guard = Some(sig);
-                return true;
-            }
+        if s.last_injected_raw_image == Some(sig) {
+            s.last_read_raw_image = Some(sig);
+            return true;
         }
-
         false
     }
 
@@ -132,8 +133,9 @@ impl EchoShield {
             height,
             hash,
         };
-        *self.last_read_raw_image.lock().unwrap() = Some(sig);
-        *self.last_injected_raw_image.lock().unwrap() = None;
+        let mut s = lock_state(&self.state);
+        s.last_read_raw_image = Some(sig);
+        s.last_injected_raw_image = None;
     }
 
     /// Record a raw image that is being injected into the OS clipboard.
@@ -144,47 +146,53 @@ impl EchoShield {
             height,
             hash,
         };
-        *self.last_injected_raw_image.lock().unwrap() = Some(sig);
-        *self.last_read_raw_image.lock().unwrap() = Some(sig);
+        let mut s = lock_state(&self.state);
+        s.last_injected_raw_image = Some(sig);
+        s.last_read_raw_image = Some(sig);
     }
 
     /// Record a fingerprint that is about to be written to host clipboard.
     pub fn record_injection(&self, fingerprint: [u8; 32]) {
-        let mut inj = self.last_injected_fingerprint.lock().unwrap();
-        *inj = Some(fingerprint);
-        let mut read = self.last_read_fingerprint.lock().unwrap();
-        *read = Some(fingerprint);
-        *self.last_read_raw_image.lock().unwrap() = None;
-        *self.last_injected_raw_image.lock().unwrap() = None;
+        let mut s = lock_state(&self.state);
+        s.last_injected_fingerprint = Some(fingerprint);
+        s.last_read_fingerprint = Some(fingerprint);
+        s.last_read_raw_image = None;
+        s.last_injected_raw_image = None;
+    }
+
+    /// Clear a failed injection so it never suppresses a later legitimate local copy.
+    pub fn rollback_injection(&self, fingerprint: &[u8; 32]) {
+        let mut s = lock_state(&self.state);
+        if s.last_injected_fingerprint.as_ref() == Some(fingerprint) {
+            s.last_injected_fingerprint = None;
+            s.last_read_fingerprint = None;
+            s.last_injected_raw_image = None;
+            s.last_read_raw_image = None;
+        }
     }
 
     /// Check if a captured clip should be suppressed.
     /// Returns true if content has not changed or was injected by Klip.
     /// Returns false if it is a genuinely new user copy that should be broadcast.
     pub fn should_suppress(&self, fingerprint: &[u8; 32]) -> bool {
-        let mut read_guard = self.last_read_fingerprint.lock().unwrap();
-        let mut inj_guard = self.last_injected_fingerprint.lock().unwrap();
+        let mut s = lock_state(&self.state);
 
         // 1. If identical to last read clip, suppress (eliminates 100ms poll storm)
-        if let Some(last_read) = *read_guard {
-            if &last_read == fingerprint {
-                return true;
-            }
+        if s.last_read_fingerprint.as_ref() == Some(fingerprint) {
+            return true;
         }
 
         // 2. If identical to last injected clip, suppress (eliminates echo loop)
-        if let Some(last_inj) = *inj_guard {
-            if &last_inj == fingerprint {
-                *read_guard = Some(*fingerprint);
-                return true;
-            }
+        if s.last_injected_fingerprint.as_ref() == Some(fingerprint) {
+            s.last_read_fingerprint = Some(*fingerprint);
+            return true;
         }
 
         // 3. New local user copy: update last read and clear injection cache
-        *read_guard = Some(*fingerprint);
-        *inj_guard = None;
-        *self.last_read_raw_image.lock().unwrap() = None;
-        *self.last_injected_raw_image.lock().unwrap() = None;
+        s.last_read_fingerprint = Some(*fingerprint);
+        s.last_injected_fingerprint = None;
+        s.last_read_raw_image = None;
+        s.last_injected_raw_image = None;
         false
     }
 }
@@ -286,5 +294,28 @@ mod tests {
         // 4. Injected non-image clip resets raw image suppression so re-copying image_a is not suppressed
         shield.record_injection([7u8; 32]);
         assert!(!shield.should_suppress_raw_image(100, 100, &raw_pixels_a));
+    }
+
+    #[test]
+    fn test_echo_shield_concurrent_read_write_no_deadlock() {
+        use std::sync::Arc;
+        let shield = Arc::new(EchoShield::new());
+        let mut handles = Vec::new();
+        for t in 0..4u8 {
+            let s = Arc::clone(&shield);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..2000u32 {
+                    let fp = [t.wrapping_add(i as u8); 32];
+                    if i % 2 == 0 {
+                        s.record_injection(fp);
+                    } else {
+                        let _ = s.should_suppress(&fp);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

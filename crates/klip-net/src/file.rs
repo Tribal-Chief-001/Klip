@@ -145,16 +145,35 @@ fn reset_code(text: &str) -> Option<u32> {
 
 fn io_err(e: std::io::Error) -> FileError {
     if e.kind() == std::io::ErrorKind::UnexpectedEof {
-        FileError::TooShort
-    } else {
-        let text = e.to_string();
-        if reset_code(&text) == Some(CANCEL_CODE) {
-            FileError::CancelledByPeer
-        } else if text.contains("stopped by peer") {
-            FileError::Peer("the other device stopped the transfer".into())
-        } else {
-            FileError::Io(text)
+        return FileError::TooShort;
+    }
+    if let Some(read_err) = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<iroh::endpoint::ReadError>())
+    {
+        if let iroh::endpoint::ReadError::Reset(code) = read_err {
+            return if code.into_inner() == u64::from(CANCEL_CODE) {
+                FileError::CancelledByPeer
+            } else {
+                FileError::Io(read_err.to_string())
+            };
         }
+    }
+    if let Some(write_err) = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<iroh::endpoint::WriteError>())
+    {
+        if matches!(write_err, iroh::endpoint::WriteError::Stopped(_)) {
+            return FileError::Peer("the other device stopped the transfer".into());
+        }
+    }
+    let text = e.to_string();
+    if reset_code(&text) == Some(CANCEL_CODE) {
+        FileError::CancelledByPeer
+    } else if text.contains("stopped by peer") {
+        FileError::Peer("the other device stopped the transfer".into())
+    } else {
+        FileError::Io(text)
     }
 }
 
@@ -414,22 +433,29 @@ where
         }
         sent += n as u64;
         progress(sent);
-        if !pace.tick(tokio::time::Instant::now(), n as u64) {
+        if sent < size && !pace.tick(tokio::time::Instant::now(), n as u64) {
             return Err(FileError::Timeout);
+        }
+        // First chunk after a resume may have waited up to DONE_TIMEOUT for receiver hashing; reset pace.
+        if offset > 0 && sent == offset + n as u64 {
+            pace = Pace::new(tokio::time::Instant::now());
         }
     }
     let mut probe = [0u8; 1];
     if source.read(&mut probe).await.map_err(io_err)? != 0 {
         return Err(FileError::TooLong);
     }
-    timeout(IDLE_TIMEOUT, async {
+    match timeout(IDLE_TIMEOUT, async {
         tx.write_all(hasher.finalize().as_bytes()).await?;
         tx.flush().await?;
         tx.shutdown().await
     })
     .await
-    .map_err(|_| FileError::Timeout)?
-    .map_err(io_err)?;
+    {
+        Err(_) => return Err(FileError::Timeout),
+        Ok(Err(e)) => return Err(peer_verdict(rx, io_err(e)).await),
+        Ok(Ok(())) => {}
+    }
     let done: FileDone = postcard::from_bytes(&read_frame(rx, DONE_TIMEOUT).await?)
         .map_err(|e| FileError::Protocol(e.to_string()))?;
     match done {
@@ -518,7 +544,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> IncomingFile<R, W> {
     /// Version 2: say yes, but the first `offset` bytes are already here. `prefix` is a hasher the caller fed
     /// with exactly those bytes; `sink` gets only the rest. The trailer is checked against the whole file.
     pub async fn accept_from<K, P>(
-        mut self,
+        self,
         offset: u64,
         prefix: P,
         sink: &mut K,
@@ -529,7 +555,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> IncomingFile<R, W> {
         P: std::future::Future<Output = std::io::Result<blake3::Hasher>>,
     {
         if offset > self.header.size {
-            self.bad("the offset is past the end of the file").await;
+            self.reject(RejectCode::Other, "the offset is past the end of the file")
+                .await;
             return Err(FileError::Protocol("resume offset past the end".into()));
         }
         let reply = if offset == 0 {
@@ -554,11 +581,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> IncomingFile<R, W> {
     {
         write_frame(&mut self.tx, &reply).await?;
         // The reply is out: hashing what is already here happens now, while the sender hashes its side too.
-        let mut hasher = match prefix.await {
-            Ok(h) => h,
-            Err(e) => {
+        let mut hasher = match timeout(DONE_TIMEOUT, prefix).await {
+            Ok(Ok(h)) => h,
+            Ok(Err(e)) => {
                 self.bad("the kept part could not be read").await;
                 return Err(FileError::Disk(e.to_string()));
+            }
+            Err(_) => {
+                self.bad("the kept part took too long to verify").await;
+                return Err(FileError::Timeout);
             }
         };
         let size = self.header.size;
@@ -570,7 +601,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> IncomingFile<R, W> {
         let mut pace = Pace::new(tokio::time::Instant::now());
         while got < size {
             let want = (size - got).min(CHUNK as u64) as usize;
-            let n = match timeout(IDLE_TIMEOUT, self.rx.read(&mut buf[..want])).await {
+            // On resume, a slower sender may still be hashing its prefix before sending the first byte.
+            let wait = if offset > 0 && got == offset {
+                DONE_TIMEOUT
+            } else {
+                IDLE_TIMEOUT
+            };
+            let n = match timeout(wait, self.rx.read(&mut buf[..want])).await {
                 Err(_) => {
                     self.bad("the sender stopped sending").await;
                     return Err(FileError::Timeout);
@@ -592,13 +629,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> IncomingFile<R, W> {
             hasher.update(&buf[..n]);
             got += n as u64;
             progress(got);
-            if !pace.tick(tokio::time::Instant::now(), n as u64) {
+            if got < size && !pace.tick(tokio::time::Instant::now(), n as u64) {
                 self.bad("the transfer was too slow").await;
                 return Err(FileError::Timeout);
             }
+            if offset > 0 && got == offset + n as u64 {
+                pace = Pace::new(tokio::time::Instant::now());
+            }
         }
         let mut trailer = [0u8; 32];
-        match timeout(IDLE_TIMEOUT, self.rx.read_exact(&mut trailer)).await {
+        let trailer_wait = if offset > 0 && offset == size {
+            DONE_TIMEOUT
+        } else {
+            IDLE_TIMEOUT
+        };
+        match timeout(trailer_wait, self.rx.read_exact(&mut trailer)).await {
             Err(_) => {
                 self.bad("the sender stopped sending").await;
                 return Err(FileError::Timeout);

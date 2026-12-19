@@ -12,7 +12,7 @@ impl KlipPaths {
     pub fn from_dir(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
         let _ = fs::create_dir_all(&dir);
-        klip_crypto::identity::restrict_to_owner(&dir, 0o700);
+        let _ = klip_crypto::identity::restrict_to_owner(&dir, 0o700);
         Self { dir }
     }
 
@@ -37,13 +37,24 @@ impl KlipPaths {
         if preferred.as_os_str().len() < MAX_SOCKET_PATH_BYTES {
             return preferred;
         }
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        base.join(format!(
-            "klip-{:016x}.sock",
-            fnv1a(self.dir.as_os_str().as_encoded_bytes())
-        ))
+        let hash = fnv1a(self.dir.as_os_str().as_encoded_bytes());
+        if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let candidate = PathBuf::from(rt).join(format!("klip-{hash:016x}.sock"));
+            if candidate.as_os_str().len() < MAX_SOCKET_PATH_BYTES {
+                return candidate;
+            }
+        }
+        #[cfg(unix)]
+        let uid = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&self.dir).map(|m| m.uid()).unwrap_or(0)
+        };
+        #[cfg(not(unix))]
+        let uid = 0u32;
+        let run_dir = std::env::temp_dir().join(format!("klip-run-{uid}"));
+        let _ = fs::create_dir_all(&run_dir);
+        let _ = klip_crypto::identity::restrict_to_owner(&run_dir, 0o700);
+        run_dir.join(format!("k-{hash:016x}.sock"))
     }
     pub fn config_file(&self) -> PathBuf {
         self.dir.join("config.json")
@@ -164,8 +175,15 @@ impl DaemonConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.poll_interval_ms < 20 {
-            return Err("poll_interval_ms must be at least 20".into());
+        let name = self.device_name.trim();
+        if name.is_empty() || name.chars().count() > 64 {
+            return Err("device_name must be between 1 and 64 characters".into());
+        }
+        if name.chars().any(|c| c.is_control()) {
+            return Err("device_name must not contain control characters".into());
+        }
+        if self.poll_interval_ms < 20 || self.poll_interval_ms > 60_000 {
+            return Err("poll_interval_ms must be between 20 and 60000".into());
         }
         if self.max_clip_bytes == 0 || self.max_clip_bytes > 256 * 1024 * 1024 {
             return Err("max_clip_bytes must be between 1 and 268435456".into());
@@ -173,8 +191,8 @@ impl DaemonConfig {
         if self.history_ttl_hours > 24 * 365 {
             return Err("history_ttl_hours must be at most 8760 (one year); 0 keeps clips until the limits push them out".into());
         }
-        if self.max_history_items == 0 {
-            return Err("max_history_items must be at least 1".into());
+        if self.max_history_items == 0 || self.max_history_items > 10_000 {
+            return Err("max_history_items must be between 1 and 10000".into());
         }
         if self.max_file_bytes == 0 || self.max_file_bytes > 64 * 1024 * 1024 * 1024 {
             return Err("max_file_bytes must be between 1 and 68719476736 (64 GiB)".into());

@@ -37,10 +37,19 @@ class CopyTrampolineActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (intent.action == ACTION_COPY) {
-            copyToClipboard()
-            finishQuietly()
+        when (intent.action) {
+            ACTION_COPY -> {
+                copyToClipboard()
+                finishQuietly()
+            }
+            ACTION_SEND_CLIPBOARD -> {}
+            else -> finishQuietly()
         }
+    }
+
+    override fun onDestroy() {
+        main.removeCallbacksAndMessages(null)
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -131,6 +140,8 @@ class CopyTrampolineActivity : Activity() {
                         putBoolean("android.content.extra.IS_SENSITIVE", true)
                     }
                 }
+                KlipRuntime.lastWrittenText = text
+                KlipRuntime.lastWrittenAtMs = System.currentTimeMillis()
                 cm.setPrimaryClip(clip)
                 toast(applicationContext, "Copied")
             } catch (e: Throwable) {

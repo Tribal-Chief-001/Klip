@@ -21,20 +21,35 @@ pub struct WindowsClipboardDriver {
 impl WindowsClipboardDriver {
     pub fn new(local_node: NodeId) -> Self {
         let clipboard = Mutex::new(Clipboard::new().ok());
+        let echo_shield = EchoShield::new();
+        if let Ok(mut guard) = clipboard.lock() {
+            if let Some(cb) = guard.as_mut() {
+                if let Ok(text) = cb.get_text() {
+                    if !text.is_empty() {
+                        echo_shield
+                            .init_baseline(compute_fingerprint(text.as_bytes(), &local_node));
+                    }
+                } else if let Ok(img) = cb.get_image() {
+                    if !klip_diff::too_many_pixels(img.width as u32, img.height as u32) {
+                        echo_shield.record_read_raw_image(img.width, img.height, &img.bytes);
+                    }
+                }
+            }
+        }
         Self {
             clipboard,
-            echo_shield: EchoShield::new(),
+            echo_shield,
             local_node,
         }
     }
 
-    /// Execute clipboard operation with exponential backoff for Win32 OpenClipboard contention
+    /// Execute clipboard operation with exponential backoff ONLY for transient Win32 OpenClipboard contention.
     fn with_retry<F, R>(&self, mut f: F) -> Result<R, PlatformError>
     where
         F: FnMut(&mut Clipboard) -> Result<R, arboard::Error>,
     {
         let mut backoff = INITIAL_BACKOFF_MS;
-        let mut guard = self.clipboard.lock().unwrap();
+        let mut guard = self.clipboard.lock().unwrap_or_else(|e| e.into_inner());
         let cb = match guard.as_mut() {
             Some(cb) => cb,
             None => {
@@ -47,18 +62,52 @@ impl WindowsClipboardDriver {
         for attempt in 0..MAX_OPEN_CLIPBOARD_RETRIES {
             match f(cb) {
                 Ok(res) => return Ok(res),
-                Err(e) => {
+                Err(arboard::Error::ClipboardOccupied) => {
                     if attempt == MAX_OPEN_CLIPBOARD_RETRIES - 1 {
-                        return Err(PlatformError::BackendUnavailable(e.to_string()));
+                        return Err(PlatformError::ClipboardBusy);
                     }
                     sleep(Duration::from_millis(backoff));
                     backoff = (backoff * 2).min(100);
                 }
+                Err(e) => return Err(PlatformError::BackendUnavailable(e.to_string())),
             }
         }
 
         Err(PlatformError::ClipboardBusy)
     }
+}
+
+/// True when a Windows password manager / privacy tool marked the current clipboard entry
+/// as excluded from clipboard viewers, monitors, history, or cloud sync.
+fn windows_clipboard_is_concealed() -> bool {
+    let ignore_formats = [
+        "Clipboard Viewer Ignore",
+        "ExcludeClipboardContentFromMonitorProcessing",
+    ];
+    for name in ignore_formats {
+        if let Some(fmt_id) = clipboard_win::register_format(name) {
+            if clipboard_win::is_format_avail(fmt_id.get()) {
+                return true;
+            }
+        }
+    }
+    let zero_flag_formats = ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"];
+    for name in zero_flag_formats {
+        if let Some(fmt_id) = clipboard_win::register_format(name) {
+            if clipboard_win::is_format_avail(fmt_id.get()) {
+                if clipboard_win::raw::open().is_ok() {
+                    let mut buf = [0u8; 4];
+                    let is_zero = clipboard_win::raw::get(fmt_id.get(), &mut buf)
+                        .is_ok_and(|n| n >= 4 && u32::from_ne_bytes(buf) == 0);
+                    let _ = clipboard_win::raw::close();
+                    if is_zero {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 impl ClipboardDriver for WindowsClipboardDriver {
@@ -67,6 +116,9 @@ impl ClipboardDriver for WindowsClipboardDriver {
     }
 
     fn read_clip(&self) -> Result<Option<CapturedClip>, PlatformError> {
+        if windows_clipboard_is_concealed() {
+            return Ok(None);
+        }
         let text_res = self.with_retry(|cb| cb.get_text());
         if let Ok(text) = text_res {
             if !text.is_empty() {
@@ -133,6 +185,9 @@ impl ClipboardDriver for WindowsClipboardDriver {
 
         let img_res = self.with_retry(|cb| cb.get_image());
         if let Ok(img) = img_res {
+            if klip_diff::too_many_pixels(img.width as u32, img.height as u32) {
+                return Ok(None);
+            }
             if let Ok(png_bytes) =
                 klip_diff::rgba_to_png(img.width as u32, img.height as u32, &img.bytes)
             {
@@ -160,13 +215,12 @@ impl ClipboardDriver for WindowsClipboardDriver {
         data: &[u8],
         sensitive: bool,
     ) -> Result<(), PlatformError> {
-        let fp = compute_fingerprint(data, &self.local_node);
-        self.echo_shield.record_injection(fp);
-
         match content_type {
-            ClipContentType::PlainTextUtf8 => {
-                let text = String::from_utf8_lossy(data).to_string();
-                self.with_retry(|cb| {
+            ClipContentType::PlainTextUtf8 | ClipContentType::CustomMime(_) => {
+                let text = String::from_utf8_lossy(data);
+                let fp = compute_fingerprint(text.as_bytes(), &self.local_node);
+                self.echo_shield.record_injection(fp);
+                let res = self.with_retry(|cb| {
                     use arboard::SetExtWindows;
                     let mut op = cb.set();
                     if sensitive {
@@ -175,18 +229,21 @@ impl ClipboardDriver for WindowsClipboardDriver {
                             .exclude_from_cloud()
                             .exclude_from_history();
                     }
-                    op.text(text.clone())
-                })?;
+                    op.text(text.as_ref())
+                });
+                if res.is_err() {
+                    self.echo_shield.rollback_injection(&fp);
+                    return res;
+                }
                 if sensitive {
                     set_windows_privacy_formats();
                 }
             }
             ClipContentType::HtmlContent => {
-                let raw_html = String::from_utf8_lossy(data);
-                let text = klip_diff::utf8_to_cf_html(&raw_html);
-                let cf_fp = compute_fingerprint(text.as_bytes(), &self.local_node);
-                self.echo_shield.record_injection(cf_fp);
-                self.with_retry(|cb| {
+                let html = String::from_utf8_lossy(data);
+                let fp = compute_fingerprint(html.as_bytes(), &self.local_node);
+                self.echo_shield.record_injection(fp);
+                let res = self.with_retry(|cb| {
                     use arboard::SetExtWindows;
                     let mut op = cb.set();
                     if sensitive {
@@ -195,43 +252,26 @@ impl ClipboardDriver for WindowsClipboardDriver {
                             .exclude_from_cloud()
                             .exclude_from_history();
                     }
-                    op.text(text.clone())
-                })?;
+                    op.html(html.as_ref(), Some(html.as_ref()))
+                });
+                if res.is_err() {
+                    self.echo_shield.rollback_injection(&fp);
+                    return res;
+                }
                 if sensitive {
                     set_windows_privacy_formats();
                 }
             }
             ClipContentType::ImagePng | ClipContentType::ImageWebP => {
-                if let Ok((width, height, rgba)) = klip_diff::png_to_rgba(data) {
-                    self.echo_shield.record_injected_raw_image(
-                        width as usize,
-                        height as usize,
-                        &rgba,
-                    );
-                    let img = ImageData {
-                        width: width as usize,
-                        height: height as usize,
-                        bytes: Cow::Owned(rgba),
-                    };
-                    self.with_retry(|cb| {
-                        use arboard::SetExtWindows;
-                        let mut op = cb.set();
-                        if sensitive {
-                            op = op
-                                .exclude_from_monitoring()
-                                .exclude_from_cloud()
-                                .exclude_from_history();
-                        }
-                        op.image(img.clone())
-                    })?;
-                    if sensitive {
-                        set_windows_privacy_formats();
-                    }
-                }
-            }
-            ClipContentType::CustomMime(_) => {
-                let text = String::from_utf8_lossy(data).to_string();
-                self.with_retry(|cb| {
+                let (width, height, rgba) =
+                    klip_diff::png_to_rgba(data).map_err(PlatformError::BackendUnavailable)?;
+                let png = klip_diff::rgba_to_png(width, height, &rgba)
+                    .map_err(PlatformError::BackendUnavailable)?;
+                let fp = compute_fingerprint(&png, &self.local_node);
+                self.echo_shield.record_injection(fp);
+                self.echo_shield
+                    .record_injected_raw_image(width as usize, height as usize, &rgba);
+                let res = self.with_retry(|cb| {
                     use arboard::SetExtWindows;
                     let mut op = cb.set();
                     if sensitive {
@@ -240,8 +280,16 @@ impl ClipboardDriver for WindowsClipboardDriver {
                             .exclude_from_cloud()
                             .exclude_from_history();
                     }
-                    op.text(text.clone())
-                })?;
+                    op.image(ImageData {
+                        width: width as usize,
+                        height: height as usize,
+                        bytes: Cow::Borrowed(&rgba),
+                    })
+                });
+                if res.is_err() {
+                    self.echo_shield.rollback_injection(&fp);
+                    return res;
+                }
                 if sensitive {
                     set_windows_privacy_formats();
                 }
@@ -261,13 +309,8 @@ fn set_windows_privacy_formats() {
         "Clipboard Viewer Ignore",
         "ExcludeClipboardContentFromMonitorProcessing",
     ];
-    let owner = unsafe { windows_sys::Win32::System::DataExchange::GetClipboardOwner() };
-    let opened = if !owner.is_null() {
-        clipboard_win::raw::open_for(owner).or_else(|_| clipboard_win::raw::open())
-    } else {
-        clipboard_win::raw::open()
-    };
-    if opened.is_ok() {
+    // Never call GetClipboardOwner() here: another app may have replaced the clipboard in the gap.
+    if clipboard_win::raw::open().is_ok() {
         for name in formats {
             if let Some(fmt_id) = clipboard_win::register_format(name) {
                 let _ = clipboard_win::raw::set_without_clear(fmt_id.get(), &[0u8; 4]);

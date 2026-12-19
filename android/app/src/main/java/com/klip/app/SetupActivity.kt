@@ -205,7 +205,6 @@ class SetupActivity : Activity() {
                             "Could not open Vivo screen directly. Open Settings → Battery → Background power consumption management → Klip.",
                             Toast.LENGTH_LONG
                         ).show()
-                        oem.openSettings(this@SetupActivity)
                     }
                 }, top = 10)
             } else if (oem.needsExtraSteps) {
@@ -387,8 +386,16 @@ class SetupActivity : Activity() {
             ))
             add(tv(AutoCopy.adbCommand(this@SetupActivity), 11f, pal.dim, mono = true).apply { setTextIsSelectable(true) }, top = 12)
             add(secondaryButton(this@SetupActivity, pal, "Copy the command") {
+                val cmd = AutoCopy.adbCommand(this@SetupActivity)
+                val clip = ClipData.newPlainText("klip helper", cmd).apply {
+                    description.extras = android.os.PersistableBundle().apply {
+                        putBoolean("android.content.extra.IS_SENSITIVE", true)
+                    }
+                }
+                KlipRuntime.lastWrittenText = cmd
+                KlipRuntime.lastWrittenAtMs = System.currentTimeMillis()
                 (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                    .setPrimaryClip(ClipData.newPlainText("klip helper", AutoCopy.adbCommand(this@SetupActivity)))
+                    .setPrimaryClip(clip)
                 Toast.makeText(this@SetupActivity, "Command copied. The text contains a secret: don't share it.", Toast.LENGTH_LONG).show()
             }, top = 10)
 
@@ -397,9 +404,15 @@ class SetupActivity : Activity() {
             val rootOn = AutoCopy.rootEnabled(this@SetupActivity)
             add(
                 if (rootOn) secondaryButton(this@SetupActivity, pal, "Turn off the root option") {
-                    Thread { AutoCopy.setRootEnabled(this@SetupActivity, false) }.start(); render()
+                    Thread {
+                        AutoCopy.setRootEnabled(this@SetupActivity, false)
+                        runOnUiThread { if (!isFinishing && !isDestroyed) render() }
+                    }.start()
                 } else primaryButton(this@SetupActivity, pal, "Start with root") {
-                    Thread { AutoCopy.setRootEnabled(this@SetupActivity, true) }.start(); render()
+                    Thread {
+                        AutoCopy.setRootEnabled(this@SetupActivity, true)
+                        runOnUiThread { if (!isFinishing && !isDestroyed) render() }
+                    }.start()
                 }, top = 10
             )
 

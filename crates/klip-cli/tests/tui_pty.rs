@@ -143,7 +143,7 @@ fn number_keys_open_screens_and_the_help_overlay_lists_keys() {
     p.send(b"3");
     assert!(p.wait_for("Pair a device", 5), "{}", p.screen());
     assert!(
-        p.wait_for("Ticket (single use):", 10),
+        p.wait_for("Ticket:", 10),
         "the real daemon issues a real ticket: {}",
         p.screen()
     );

@@ -67,6 +67,12 @@ pub fn same(a: &DaemonConfig, b: &DaemonConfig) -> bool {
         && a.poll_interval_ms == b.poll_interval_ms
         && a.max_clip_bytes == b.max_clip_bytes
         && a.lan_discovery == b.lan_discovery
+        && a.auto_send_images == b.auto_send_images
+        && a.accept_files == b.accept_files
+        && a.receive_dir == b.receive_dir
+        && a.max_file_bytes == b.max_file_bytes
+        && a.file_space_factor == b.file_space_factor
+        && a.file_protocol_v2 == b.file_protocol_v2
 }
 
 pub fn info_of(c: &DaemonConfig) -> ConfigInfo {
@@ -190,11 +196,20 @@ pub fn on_saved(app: &mut AppState, res: Result<(), String>) {
     }
 }
 
-pub fn on_restarted(app: &mut AppState, res: Result<u32, crate::api::ApiError>) {
+pub fn on_restarted(
+    app: &mut AppState,
+    res: Result<u32, crate::api::ApiError>,
+    fx: &mut Vec<Effect>,
+) {
     app.settings.restarting = false;
     match res {
         Ok(pid) => {
             app.settings.baseline = app.settings.file.clone().or(app.settings.baseline.take());
+            app.hello = crate::app::HelloState::Unknown;
+            if !app.inflight.hello {
+                app.inflight.hello = true;
+                fx.push(Effect::Hello);
+            }
             app.toast(ToastKind::Ok, format!("Klip restarted (PID {pid})"));
         }
         Err(e) => {
@@ -286,6 +301,11 @@ pub fn key(app: &mut AppState, k: KeyEvent, fx: &mut Vec<Effect>) {
                     ToastKind::Warn,
                     "config.json has an error: reset it from the last row first",
                 );
+            } else if app.settings.file.is_none() {
+                app.toast(
+                    ToastKind::Warn,
+                    "Still loading config.json: wait a moment before saving",
+                );
             } else {
                 fx.push(Effect::WriteConfig(app.settings.draft.clone()));
             }
@@ -303,6 +323,10 @@ pub fn key(app: &mut AppState, k: KeyEvent, fx: &mut Vec<Effect>) {
 }
 
 fn ask_restart(app: &mut AppState) {
+    if app.settings.restarting {
+        app.toast(ToastKind::Info, "Klip is already restarting…");
+        return;
+    }
     app.modal = Some(Modal::Confirm {
         title: "Restart Klip?".to_string(),
         body: "Klip stops and starts again so it reads the saved settings. Syncing pauses for a few seconds.".to_string(),

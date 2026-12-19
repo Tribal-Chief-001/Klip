@@ -244,6 +244,7 @@ pub struct AppState {
     pub resize_request: Option<(u16, u16)>,
     pub told_old: bool,
     pub told_version: bool,
+    pub starting_daemon: bool,
     /// Draw QR codes with light modules as blocks (right for light-on-dark terminals).
     pub invert_qr: bool,
 }
@@ -277,6 +278,7 @@ impl AppState {
             resize_request: None,
             told_old: false,
             told_version: false,
+            starting_daemon: false,
             invert_qr: true,
         }
     }
@@ -463,6 +465,12 @@ pub fn update(app: &mut AppState, msg: Msg) -> Vec<Effect> {
         }
         Msg::Mouse(m) => on_mouse(app, m, &mut fx),
         Msg::Resize(w, h) => {
+            if let Some(target) = app.pair.requested_size {
+                if (w, h) != target {
+                    app.pair.orig_size = None;
+                    app.pair.requested_size = None;
+                }
+            }
             app.size = (w, h);
             app.dirty = true;
         }
@@ -517,7 +525,7 @@ fn on_key(app: &mut AppState, k: KeyEvent, fx: &mut Vec<Effect>) {
             return;
         }
     }
-    if ctrl {
+    if ctrl && !crate::screens::text_focus(app) && app.modal.is_none() {
         match k.code {
             KeyCode::Right => {
                 let next = app.screen.next();
@@ -529,12 +537,12 @@ fn on_key(app: &mut AppState, k: KeyEvent, fx: &mut Vec<Effect>) {
                 go(app, prev, fx);
                 return;
             }
-            KeyCode::Char('l') => {
-                app.force_clear = true;
-                return;
-            }
             _ => {}
         }
+    }
+    if ctrl && k.code == KeyCode::Char('l') {
+        app.force_clear = true;
+        return;
     }
     if app.modal.is_some() {
         on_modal_key(app, k, fx);
@@ -601,7 +609,7 @@ fn on_paste(app: &mut AppState, text: &str, fx: &mut Vec<Effect>) {
 }
 
 fn on_mouse(app: &mut AppState, m: MouseEvent, fx: &mut Vec<Effect>) {
-    if !app.mouse_on || app.modal.is_some() {
+    if !app.mouse_on || app.modal.is_some() || app.size.0 < 40 || app.size.1 < 12 {
         return;
     }
     match m.kind {
@@ -613,8 +621,14 @@ fn on_mouse(app: &mut AppState, m: MouseEvent, fx: &mut Vec<Effect>) {
                 go(app, s, fx);
             }
         }
-        MouseEventKind::ScrollUp => crate::screens::scroll(app, -3),
-        MouseEventKind::ScrollDown => crate::screens::scroll(app, 3),
+        MouseEventKind::ScrollUp => {
+            crate::screens::scroll(app, -3);
+            app.dirty = true;
+        }
+        MouseEventKind::ScrollDown => {
+            crate::screens::scroll(app, 3);
+            app.dirty = true;
+        }
         _ => {}
     }
 }
@@ -622,6 +636,17 @@ fn on_mouse(app: &mut AppState, m: MouseEvent, fx: &mut Vec<Effect>) {
 fn on_modal_key(app: &mut AppState, k: KeyEvent, fx: &mut Vec<Effect>) {
     let Some(modal) = app.modal.take() else {
         return;
+    };
+    let k = if matches!(
+        &modal,
+        Modal::Pause {
+            custom: Some(_),
+            ..
+        }
+    ) {
+        k
+    } else {
+        fold_case(k)
     };
     let closes = matches!(k.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'));
     app.modal = match modal {
@@ -861,6 +886,7 @@ fn on_reply(app: &mut AppState, reply: Reply, fx: &mut Vec<Effect>) {
             format!("Could not stop Klip: {}", e.plain()),
         ),
         Reply::DaemonStarted(Ok(pid)) => {
+            app.starting_daemon = false;
             app.toast(ToastKind::Ok, format!("Klip started (PID {pid})"))
         }
         Reply::PairStarted { session, result } => {
@@ -902,7 +928,7 @@ fn on_reply(app: &mut AppState, reply: Reply, fx: &mut Vec<Effect>) {
             ToastKind::Error,
             format!("Could not install: {}", e.plain()),
         ),
-        Reply::DaemonRestarted(res) => crate::screens::settings::on_restarted(app, res),
+        Reply::DaemonRestarted(res) => crate::screens::settings::on_restarted(app, res, fx),
         Reply::FileLoaded { path, result } => {
             crate::screens::send::on_file_loaded(app, path, result)
         }
@@ -910,6 +936,7 @@ fn on_reply(app: &mut AppState, reply: Reply, fx: &mut Vec<Effect>) {
             crate::screens::pair::on_joined(app, session, result)
         }
         Reply::DaemonStarted(Err(e)) => {
+            app.starting_daemon = false;
             app.modal = Some(Modal::Notice {
                 title: "Could not start Klip".to_string(),
                 body: format!("{}\n\nThe Log screen (6) shows more.", e.plain()),
@@ -951,9 +978,11 @@ fn on_status(app: &mut AppState, s: DaemonStatusInfo, fx: &mut Vec<Effect>) {
     app.status = Some(s);
     let n = app.status.as_ref().map(|s| s.peers.len()).unwrap_or(0);
     app.devices.selected = app.devices.selected.min(n.saturating_sub(1));
-    if from_down {
-        // The daemon may have been restarted (even upgraded): ask again what it can do.
-        app.hello = HelloState::Unknown;
+    if from_down || matches!(app.hello, HelloState::Unknown) {
+        // The daemon may have been restarted (even upgraded), or the first Hello failed transiently.
+        if from_down {
+            app.hello = HelloState::Unknown;
+        }
         if !app.inflight.hello {
             app.inflight.hello = true;
             fx.push(Effect::Hello);

@@ -10,9 +10,9 @@ android {
     defaultConfig {
         applicationId = "com.klip.app"
         minSdk = 26
-        targetSdk = 34
-        versionCode = 25
-        versionName = "0.12.0-alpha"
+        targetSdk = 35
+        versionCode = 26
+        versionName = "0.13.0-alpha"
     }
 
     // One APK per CPU type instead of one 39 MB universal file: phones get only their own native
@@ -63,9 +63,7 @@ android {
     lint {
         abortOnError = true
         checkReleaseBuilds = false
-        // UniFFI generated bindings feature runtime reflection fallbacks for java.lang.ref.Cleaner
-        // which triggers false-positive NewApi warnings on minSdk 26.
-        disable += "NewApi"
+        lintConfig = file("lint.xml")
     }
 }
 

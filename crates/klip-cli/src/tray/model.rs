@@ -73,6 +73,23 @@ impl Summary {
         }
     }
 
+    /// True when two pictures agree on everything except ticking ages (so D-Bus does not spam updates every poll).
+    pub fn same_structure(&self, other: &Self) -> bool {
+        let subtitle_same = matches!(self.state, State::Connected | State::Paused)
+            || self.subtitle == other.subtitle;
+        self.state == other.state
+            && self.title == other.title
+            && subtitle_same
+            && self.badge == other.badge
+            && self.any_online == other.any_online
+            && self.image == other.image
+            && self.auto_images == other.auto_images
+            && self.images_known == other.images_known
+            && self.problem == other.problem
+            && self.files == other.files
+            && self.can_send_file == other.can_send_file
+    }
+
     /// The hover text: the title, the detail and the image line.
     pub fn tooltip_body(&self) -> String {
         let mut lines = Vec::new();

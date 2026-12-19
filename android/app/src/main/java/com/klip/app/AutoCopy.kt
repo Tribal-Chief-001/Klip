@@ -15,7 +15,8 @@ object AutoCopy {
 
     @Volatile var lastRootResult: String? = null
         private set
-    private var lastRootTry = 0L
+    @Volatile private var lastRootTry = 0L
+    @Volatile private var rootDeniedUntil = 0L
 
     /** The command that starts the helper in the background, to be run by the shell user (or root). */
     fun shellCommand(ctx: Context): String {
@@ -47,7 +48,7 @@ object AutoCopy {
     fun startWithRoot(ctx: Context, force: Boolean = false) {
         if (!rootEnabled(ctx) || ClipHelperServer.connected) return
         val now = System.currentTimeMillis()
-        if (!force && now - lastRootTry < 60_000) return
+        if (!force && (now - lastRootTry < 60_000 || now < rootDeniedUntil)) return
         lastRootTry = now
         val cmd = shellCommand(ctx)
         // `su -c` (Magisk, SuperSU) first, then the plain `su 0 sh -c` form some builds use; the PATH may not
@@ -66,7 +67,7 @@ object AutoCopy {
                         return
                     }
                     if (!finished) {
-                        p.destroy()
+                        p.destroyForcibly()
                         lastRootResult = "Root did not answer (is a permission prompt waiting?)"
                         return
                     }
@@ -80,6 +81,7 @@ object AutoCopy {
             return
         }
         if (denied) {
+            rootDeniedUntil = System.currentTimeMillis() + 5 * 60_000L
             lastRootResult = "Root exists but refused Klip (permission denied). Allow Klip in your root manager."
             Log.w(TAG, lastRootResult!!)
             return

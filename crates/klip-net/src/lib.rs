@@ -4,8 +4,9 @@
 //! - A device is identified by its Ed25519 public key (`EndpointId`). QUIC/TLS 1.3 with raw
 //!   public keys authenticates both sides, so no application-layer re-encryption is needed.
 //! - Only *paired* peers may open a sync connection. Anyone else is closed immediately.
-//! - Pairing uses a single-use, short-lived, 128-bit secret carried out-of-band (QR/ticket) and
-//!   must be approved on the host before the peer is trusted.
+//! - Pairing uses a short-lived, 128-bit secret carried out-of-band (QR/ticket) and must be
+//!   approved on the host before the peer is trusted; the secret stays active on decline or timeout
+//!   until accepted, cancelled, or expired.
 //! - Sync is online-only by design: there is no mailbox or store-and-forward.
 
 mod error;

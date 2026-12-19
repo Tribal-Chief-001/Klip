@@ -85,24 +85,25 @@ impl TextBuf {
         let mut room = self.max_bytes.saturating_sub(self.byte_len());
         let mut take = String::new();
         let mut inserted = 0;
-        for ch in normalized.chars() {
-            let n = ch.len_utf8();
+        for g in normalized.graphemes(true) {
+            let n = g.len();
             if n > room {
                 break;
             }
             room -= n;
-            take.push(ch);
+            take.push_str(g);
             inserted += n;
         }
         let at = boff(&self.lines[self.row], self.col);
         let tail = self.lines[self.row].split_off(at);
         let mut pieces = take.split('\n');
         self.lines[self.row].push_str(pieces.next().unwrap_or(""));
-        let mut cur = self.row;
-        for p in pieces {
-            cur += 1;
-            self.lines.insert(cur, p.to_string());
+        let rest: Vec<String> = pieces.map(str::to_string).collect();
+        let added = rest.len();
+        if added > 0 {
+            self.lines.splice(self.row + 1..self.row + 1, rest);
         }
+        let cur = self.row + added;
         let end_byte = self.lines[cur].len();
         self.lines[cur].push_str(&tail);
         self.row = cur;

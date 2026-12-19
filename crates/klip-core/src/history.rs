@@ -3,7 +3,8 @@ use klip_proto::hlc::NodeId;
 use klip_proto::ipc::HistoryItem;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
 /// A clip larger than this keeps only its preview in history (the OS clipboard holds the content).
 pub const MAX_STORED_ITEM_BYTES: usize = 256 * 1024;
@@ -33,13 +34,28 @@ fn is_bitmap(content: &[u8]) -> bool {
         )
 }
 
+struct StoredItem {
+    item: HistoryItem,
+    added_at: Instant,
+    content_type: Option<ClipContentType>,
+}
+
+impl Drop for StoredItem {
+    fn drop(&mut self) {
+        if self.item.is_sensitive {
+            self.item.full_content.zeroize();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct HistoryBuffer {
-    items: Arc<Mutex<VecDeque<HistoryItem>>>,
+    items: Arc<Mutex<VecDeque<StoredItem>>>,
     capacity: usize,
     /// Items older than this are forgotten; 0 keeps them until the item or size limits push them out.
     max_age_ms: u64,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    use_monotonic_ttl: bool,
 }
 
 fn wall_clock_ms() -> u64 {
@@ -49,42 +65,67 @@ fn wall_clock_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn lock_items<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl HistoryBuffer {
     pub fn new(capacity: usize) -> Self {
         Self::with_max_age(capacity, 0)
     }
 
     pub fn with_max_age(capacity: usize, max_age_ms: u64) -> Self {
-        Self::with_clock(capacity, max_age_ms, Arc::new(wall_clock_ms))
+        let cap = capacity.min(10_000);
+        Self {
+            items: Arc::new(Mutex::new(VecDeque::with_capacity(cap))),
+            capacity,
+            max_age_ms,
+            clock: Arc::new(wall_clock_ms),
+            use_monotonic_ttl: true,
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_clock(
         capacity: usize,
         max_age_ms: u64,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Self {
+        let cap = capacity.min(10_000);
         Self {
-            items: Arc::new(Mutex::new(VecDeque::with_capacity(capacity))),
+            items: Arc::new(Mutex::new(VecDeque::with_capacity(cap))),
             capacity,
             max_age_ms,
             clock,
+            use_monotonic_ttl: false,
         }
     }
 
     /// Drop expired items. The newest item is at the front, so the expired ones are at the back.
-    fn drop_expired(&self, items: &mut VecDeque<HistoryItem>) {
+    fn drop_expired(&self, items: &mut VecDeque<StoredItem>) {
         if self.max_age_ms == 0 {
             return;
         }
-        let cutoff = (self.clock)().saturating_sub(self.max_age_ms);
-        while items.back().is_some_and(|i| i.timestamp_ms < cutoff) {
-            items.pop_back();
+        if self.use_monotonic_ttl {
+            let max_age = std::time::Duration::from_millis(self.max_age_ms);
+            let now = Instant::now();
+            while items
+                .back()
+                .is_some_and(|i| now.saturating_duration_since(i.added_at) >= max_age)
+            {
+                items.pop_back();
+            }
+        } else {
+            let cutoff = (self.clock)().saturating_sub(self.max_age_ms);
+            while items.back().is_some_and(|i| i.item.timestamp_ms < cutoff) {
+                items.pop_back();
+            }
         }
     }
 
     /// For the daemon's periodic call: frees expired items even when nobody reads the history.
     pub fn prune_expired(&self) {
-        let mut lock = self.items.lock().unwrap();
+        let mut lock = lock_items(&self.items);
         self.drop_expired(&mut lock);
     }
 
@@ -96,6 +137,21 @@ impl HistoryBuffer {
         content: Vec<u8>,
         is_sensitive: bool,
     ) {
+        self.push_typed(id, origin_node, origin_name, None, content, is_sensitive);
+    }
+
+    pub fn push_typed(
+        &self,
+        id: [u8; 16],
+        origin_node: NodeId,
+        origin_name: String,
+        content_type: Option<ClipContentType>,
+        content: Vec<u8>,
+        is_sensitive: bool,
+    ) {
+        if self.capacity == 0 {
+            return;
+        }
         let size_bytes = content.len();
         let preview = if is_sensitive {
             "•••••••••••••••• (Sensitive Token / Key)".to_string()
@@ -108,42 +164,58 @@ impl HistoryBuffer {
         } else {
             let s = String::from_utf8_lossy(&content);
             let mut preview_str = s.chars().take(80).collect::<String>();
-            if s.chars().count() > 80 {
+            if s.chars().nth(80).is_some() {
                 preview_str.push_str("...");
             }
             preview_str
         };
 
         let now = (self.clock)();
-
-        let item = HistoryItem {
-            id,
-            origin_node,
-            origin_name,
-            timestamp_ms: now,
-            content_preview: preview,
-            full_content: if size_bytes <= MAX_STORED_ITEM_BYTES {
-                content
-            } else {
-                Vec::new()
-            },
-            size_bytes,
-            is_sensitive,
+        let stored_content = if size_bytes <= MAX_STORED_ITEM_BYTES {
+            content
+        } else {
+            let mut c = content;
+            if is_sensitive {
+                c.zeroize();
+            }
+            Vec::new()
         };
 
-        let mut lock = self.items.lock().unwrap();
+        let item = StoredItem {
+            item: HistoryItem {
+                id,
+                origin_node,
+                origin_name,
+                timestamp_ms: now,
+                content_preview: preview,
+                full_content: stored_content,
+                size_bytes,
+                is_sensitive,
+            },
+            added_at: Instant::now(),
+            content_type,
+        };
+
+        let mut lock = lock_items(&self.items);
         self.drop_expired(&mut lock);
         if lock.len() >= self.capacity {
             lock.pop_back();
         }
         lock.push_front(item);
         // Bound the memory history holds: strip the oldest stored content until under budget.
-        let mut total: usize = lock.iter().map(|i| i.full_content.len()).sum();
+        let mut total: usize = lock.iter().map(|i| i.item.full_content.len()).sum();
         while total > MAX_STORED_TOTAL_BYTES {
-            match lock.iter_mut().rev().find(|i| !i.full_content.is_empty()) {
+            match lock
+                .iter_mut()
+                .rev()
+                .find(|i| !i.item.full_content.is_empty())
+            {
                 Some(oldest) => {
-                    total -= oldest.full_content.len();
-                    oldest.full_content = Vec::new();
+                    total -= oldest.item.full_content.len();
+                    if oldest.item.is_sensitive {
+                        oldest.item.full_content.zeroize();
+                    }
+                    oldest.item.full_content = Vec::new();
                 }
                 None => break,
             }
@@ -151,26 +223,36 @@ impl HistoryBuffer {
     }
 
     pub fn get_recent(&self, limit: usize) -> Vec<HistoryItem> {
-        let mut lock = self.items.lock().unwrap();
+        let mut lock = lock_items(&self.items);
         self.drop_expired(&mut lock);
-        lock.iter().take(limit).cloned().collect()
+        lock.iter().take(limit).map(|s| s.item.clone()).collect()
     }
 
     pub fn get_by_id(&self, id: [u8; 16]) -> Option<HistoryItem> {
-        let mut lock = self.items.lock().unwrap();
+        let mut lock = lock_items(&self.items);
         self.drop_expired(&mut lock);
-        lock.iter().find(|i| i.id == id).cloned()
+        lock.iter()
+            .find(|i| i.item.id == id)
+            .map(|s| s.item.clone())
+    }
+
+    pub fn get_typed_by_id(&self, id: [u8; 16]) -> Option<(Option<ClipContentType>, HistoryItem)> {
+        let mut lock = lock_items(&self.items);
+        self.drop_expired(&mut lock);
+        lock.iter()
+            .find(|i| i.item.id == id)
+            .map(|s| (s.content_type.clone(), s.item.clone()))
     }
 
     /// Forget everything kept in history (local only; nothing is sent to other devices).
     pub fn clear(&self) {
-        self.items.lock().unwrap().clear();
+        lock_items(&self.items).clear();
     }
 
     pub fn last_item(&self) -> Option<HistoryItem> {
-        let mut lock = self.items.lock().unwrap();
+        let mut lock = lock_items(&self.items);
         self.drop_expired(&mut lock);
-        lock.front().cloned()
+        lock.front().map(|s| s.item.clone())
     }
 }
 

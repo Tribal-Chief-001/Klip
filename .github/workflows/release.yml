@@ -60,11 +60,12 @@ jobs:
             echo "C:\Program Files (x86)\Inno Setup 6" >> $env:GITHUB_PATH
             $env:Path += ";C:\Program Files (x86)\Inno Setup 6"
           }
-          & iscc packaging/innosetup/klip.iss
+          $AppVer = ("${{ github.ref_name }}" -replace '^v', '') -replace '-.*$', ''
+          & iscc "/DMyAppVersion=$AppVer" packaging/innosetup/klip.iss
           $installer = (Get-ChildItem -Path target\installer\Klip-Setup-*.exe | Select-Object -First 1).FullName
           $installerName = (Get-Item $installer).Name
           $h = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
-          "$h  $installerName" | Out-File -Encoding ascii "$installer.sha256"
+          [System.IO.File]::WriteAllText("$installer.sha256", "$h  $installerName`n", [System.Text.UTF8Encoding]::new($false))
 
       - name: Checksum (Unix)
         if: matrix.os != 'windows-latest'
@@ -75,7 +76,7 @@ jobs:
         shell: pwsh
         run: |
           $h = (Get-FileHash ${{ matrix.artifact_name }} -Algorithm SHA256).Hash.ToLower()
-          "$h  ${{ matrix.artifact_name }}" | Out-File -Encoding ascii ${{ matrix.artifact_name }}.sha256
+          [System.IO.File]::WriteAllText("${{ matrix.artifact_name }}.sha256", "$h  ${{ matrix.artifact_name }}`n", [System.Text.UTF8Encoding]::new($false))
 
       - name: Upload Release Asset (Windows)
         if: matrix.os == 'windows-latest'

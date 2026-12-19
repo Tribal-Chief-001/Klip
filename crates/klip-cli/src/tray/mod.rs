@@ -174,12 +174,27 @@ pub fn windows_terminal_args(exe: &str) -> Result<Vec<String>, String> {
     Ok(["/c", "start", "Klip", exe].map(String::from).to_vec())
 }
 
+#[cfg(windows)]
+pub fn windows_terminal_raw_args(exe: &str) -> Result<String, String> {
+    if exe.is_empty()
+        || exe.chars().any(|c| {
+            matches!(
+                c,
+                '&' | '|' | '^' | '<' | '>' | '%' | '"' | '\n' | '\r' | '\0'
+            )
+        })
+    {
+        return Err("the path to klip has characters cmd.exe would read as commands".to_string());
+    }
+    Ok(format!("/c start \"\" \"{exe}\""))
+}
+
 /// Windows: a console window running `klip` (the terminal app).
 #[cfg(windows)]
 pub fn open_terminal(exe: &Path) -> Result<(), String> {
-    let args = windows_terminal_args(&exe.to_string_lossy())?;
+    let raw = windows_terminal_raw_args(&exe.to_string_lossy())?;
     let out = Command::new("cmd")
-        .args(args)
+        .raw_arg(raw)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .creation_flags(0x0800_0000) // the cmd.exe itself stays hidden; `start` makes the console
@@ -278,6 +293,12 @@ pub fn open_terminal(exe: &Path) -> Result<(), String> {
     Err("No terminal program found. Run klip in a terminal.".to_string())
 }
 
+/// Fallback for unsupported desktop OS targets (e.g. BSDs).
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn open_terminal(_exe: &Path) -> Result<(), String> {
+    Err("Opening a terminal from the tray is not supported on this OS.".to_string())
+}
+
 /// Start the tray in the background and return its process id.
 pub fn start_detached() -> Result<u32, String> {
     if is_running() {
@@ -326,6 +347,10 @@ pub async fn run() -> Result<(), String> {
         tokio::spawn(controller::run(cmd_rx, out_tx));
         // The menu bar / notification area needs the main thread: this call blocks it for the life of the tray.
         desktop::run(cmd_tx, out_rx)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        Err("The tray icon is not supported on this OS.".to_string())
     }
 }
 
@@ -393,9 +418,11 @@ const MAC_PICKER: [&str; 5] = [
 ];
 
 const WINDOWS_PICKER: &str = "Add-Type -AssemblyName System.Windows.Forms; \
+$f = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }; \
 $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; $d.Title = 'Send files with Klip'; \
-if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $d.FileNames | ForEach-Object { $_ } }";
+if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { \
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $d.FileNames | ForEach-Object { $_ } }; \
+$f.Dispose()";
 
 /// The file dialog of a system as a programme and its arguments, when the programme exists (`has`).
 /// Linux: `zenity`, else `kdialog`. macOS: `osascript`. Windows: PowerShell with the .NET dialog.
@@ -455,7 +482,8 @@ pub fn parse_picker_output(os: Os, text: &str) -> Vec<String> {
         _ => p.starts_with('/'),
     };
     let parts: Vec<&str> = if os == Os::Linux && text.contains(PICKER_SEPARATOR) {
-        text.trim_end_matches('\n')
+        text.strip_suffix('\n')
+            .unwrap_or(text)
             .split(PICKER_SEPARATOR)
             .collect()
     } else {
@@ -497,7 +525,21 @@ fn on_path(program: &str) -> bool {
         vec![program.to_string()]
     };
     std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| names.iter().any(|n| dir.join(n).is_file()))
+        std::env::split_paths(&paths).any(|dir| {
+            names.iter().any(|n| {
+                let p = dir.join(n);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::metadata(&p)
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                }
+                #[cfg(not(unix))]
+                {
+                    p.is_file()
+                }
+            })
+        })
     })
 }
 
@@ -510,9 +552,11 @@ pub fn picker_available() -> bool {
 pub fn pick_files() -> Result<Vec<String>, String> {
     let os = current_os();
     let (program, args) = picker_command_for(os, on_path).ok_or("no file dialog is available")?;
-    let out = Command::new(&program)
-        .args(args)
-        .stdin(Stdio::null())
+    let mut cmd = Command::new(&program);
+    cmd.args(args).stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let out = cmd
         .output()
         .map_err(|e| format!("cannot run {program}: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);

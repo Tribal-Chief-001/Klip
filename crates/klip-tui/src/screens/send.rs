@@ -76,10 +76,34 @@ fn ensure_visible(app: &mut AppState) {
     } else if row >= app.send.top + h {
         app.send.top = row + 1 - h;
     }
-    if col < app.send.left {
+    let line = &app.send.buf.lines()[row];
+    let left = app.send.left;
+    if col < left {
         app.send.left = col;
-    } else if col >= app.send.left + w.saturating_sub(1) {
-        app.send.left = col + 2 - w.max(2);
+    } else {
+        let mut vis_cols = 0usize;
+        for g in line
+            .graphemes(true)
+            .skip(left)
+            .take(col.saturating_sub(left))
+        {
+            vis_cols += width(&clean(g));
+        }
+        let max_cols = w.saturating_sub(1);
+        if vis_cols >= max_cols {
+            let mut new_left = col;
+            let mut acc = 0usize;
+            let gs: Vec<&str> = line.graphemes(true).take(col).collect();
+            while new_left > 0 {
+                let gw = width(&clean(gs[new_left - 1]));
+                if acc + gw > max_cols {
+                    break;
+                }
+                acc += gw;
+                new_left -= 1;
+            }
+            app.send.left = new_left;
+        }
     }
 }
 
@@ -239,6 +263,11 @@ pub fn key(app: &mut AppState, k: KeyEvent, fx: &mut Vec<Effect>) {
                 app.send.buf.clear();
                 app.send.large = None;
                 app.send.result = None;
+                app.send.top = 0;
+                app.send.left = 0;
+            }
+            KeyCode::Esc if app.send.sending => {
+                app.send.sending = false;
             }
             _ => {}
         }
@@ -356,12 +385,16 @@ fn draw_editor(app: &AppState, theme: &Theme, f: &mut Frame, area: Rect) {
             one_line(&l.path),
             fmt::bytes(l.text.len())
         );
-        let cut = l
-            .text
-            .char_indices()
-            .nth(PREVIEW_BYTES)
-            .map(|(i, _)| i)
-            .unwrap_or(l.text.len());
+        let preview_cap = PREVIEW_BYTES.min(
+            (inner.width as usize)
+                .saturating_mul((inner.height as usize).saturating_add(2))
+                .saturating_mul(4)
+                .max(256),
+        );
+        let mut cut = preview_cap.min(l.text.len());
+        while cut > 0 && !l.text.is_char_boundary(cut) {
+            cut -= 1;
+        }
         let mut lines = vec![Line::from(Span::styled(
             truncate(&head, inner.width as usize),
             theme.st_warn(),

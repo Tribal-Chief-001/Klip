@@ -11,7 +11,8 @@ import android.widget.Toast
 class ShareImageActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val uri = streamUri()
+        val uri = try { streamUri() } catch (_: Throwable) { null }
+            ?.takeIf { FileText.shareableScheme(it.scheme) }
         if (uri == null) {
             Toast.makeText(this, "Klip: no image received", Toast.LENGTH_SHORT).show()
             finish()

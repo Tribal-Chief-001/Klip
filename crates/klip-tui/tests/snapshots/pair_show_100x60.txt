@@ -2,7 +2,7 @@
 ┌ Pair a device ───────────────────────────────────────────────────────────────────────────────────┐
 │ c  Show a code    j  Join with a ticket                                                          │
 │                                                                                                  │
-│█████████████████████████████████████████████  Ticket (single use):                               │
+│█████████████████████████████████████████████  Ticket:                                            │
 │█████████████████████████████████████████████    klip1ABCDEFGHJKLMNPQRSTUVWXYZ23456789ABCDEFGHJKLM│
 │████ ▄▄▄▄▄ █ ▀▀▄ ▄▀ ▄▄████▀▀ ▀▄▄▀█ ▄▄▄▄▄ ████    NPQRSTUVWXYZ23456789ABCDEFGHJKLMNPQRSTUVWXYZ23456│
 │████ █   █ ███ ▄▄▀█▄█▀ ▄ ██▄ █▄▄ █ █   █ ████    789ABCDEFGHJKLMNPQRSTUVWXYZ23456789              │

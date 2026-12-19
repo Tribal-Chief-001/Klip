@@ -124,10 +124,14 @@ pub fn strip_ansi(s: &str) -> String {
         if c == '\u{1b}' && chars.peek() == Some(&'[') {
             chars.next();
             while let Some(&n) = chars.peek() {
-                chars.next();
                 if ('\u{40}'..='\u{7e}').contains(&n) {
+                    chars.next();
                     break;
                 }
+                if !('\u{20}'..='\u{3f}').contains(&n) {
+                    break;
+                }
+                chars.next();
             }
         } else {
             out.push(c);

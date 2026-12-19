@@ -25,9 +25,10 @@ object KlipRuntime {
     private val contextInstalled = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private fun installContextOnce(ctx: Context) {
-        if (contextInstalled.compareAndSet(false, true)) {
+        if (!contextInstalled.get()) {
             System.loadLibrary("klip_android")
             installAndroidContext(ctx.applicationContext)
+            contextInstalled.set(true)
         }
     }
 
@@ -140,7 +141,10 @@ object KlipRuntime {
         }.getOrDefault(false)
 
     fun stop() = synchronized(lock) {
-        engine?.let { runCatching { it.stop() } }
+        engine?.let {
+            runCatching { it.stop() }
+            runCatching { it.close() }
+        }
         engine = null
     }
 }

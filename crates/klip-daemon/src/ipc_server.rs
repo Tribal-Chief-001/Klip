@@ -16,6 +16,7 @@ use tokio::net::UnixListener;
 use tokio::time::timeout;
 
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
 const MIN_PAIR_TTL_SECS: u64 = 30;
 const MAX_PAIR_TTL_SECS: u64 = 600;
 
@@ -41,7 +42,7 @@ impl IpcServer {
             )
         })?;
         // The socket can read clipboard history and stop the daemon: owner only.
-        klip_crypto::identity::restrict_to_owner(&sock_path, 0o600);
+        klip_crypto::identity::restrict_to_owner(&sock_path, 0o600)?;
         Ok(listener)
     }
 
@@ -76,14 +77,12 @@ impl IpcServer {
         first: tokio::net::windows::named_pipe::NamedPipeServer,
     ) {
         let name = self.sync.paths.ipc_pipe_name();
+        let clients = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
         let mut server = first;
         loop {
             tokio::select! {
                 _ = self.shutdown.wait() => break,
                 connected = server.connect() => {
-                    // One failed connect or one failed create must not end the control channel for
-                    // good (every command would then say "not running"): log it, make a fresh
-                    // instance (retrying with a growing pause) and carry on until shutdown.
                     let ready = match connected {
                         Ok(()) => Some(server),
                         Err(e) => {
@@ -91,17 +90,20 @@ impl IpcServer {
                             None
                         }
                     };
+                    if let Some(ready) = ready {
+                        if let Ok(permit) = Arc::clone(&clients).try_acquire_owned() {
+                            let sync = Arc::clone(&self.sync);
+                            let shutdown = Arc::clone(&self.shutdown);
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                Self::handle_client(ready, sync, shutdown).await;
+                            });
+                        }
+                    }
                     server = match self.next_instance(&mut security, &name).await {
                         Some(next) => next,
                         None => break,
                     };
-                    if let Some(ready) = ready {
-                        let sync = Arc::clone(&self.sync);
-                        let shutdown = Arc::clone(&self.shutdown);
-                        tokio::spawn(async move {
-                            Self::handle_client(ready, sync, shutdown).await;
-                        });
-                    }
                 }
             }
         }
@@ -132,14 +134,29 @@ impl IpcServer {
 
     #[cfg(unix)]
     pub async fn serve(&self, listener: UnixListener) {
+        let clients = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
+        let owner_uid = unsafe { libc::geteuid() };
         loop {
             tokio::select! {
                 _ = self.shutdown.wait() => break,
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => {
+                        if let Ok(cred) = stream.peer_cred() {
+                            if cred.uid() != owner_uid {
+                                eprintln!(
+                                    "warning: rejected IPC connection from unauthorized uid {}",
+                                    cred.uid()
+                                );
+                                continue;
+                            }
+                        }
+                        let Ok(permit) = Arc::clone(&clients).try_acquire_owned() else {
+                            continue;
+                        };
                         let sync = Arc::clone(&self.sync);
                         let shutdown = Arc::clone(&self.shutdown);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             Self::handle_client(stream, sync, shutdown).await;
                         });
                     }
@@ -166,16 +183,29 @@ impl IpcServer {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let cap = max_request_bytes(sync.config.max_clip_bytes);
-        let request = match timeout(IPC_IO_TIMEOUT, Self::read_request(&mut stream, cap)).await {
+        let read_timeout = IPC_IO_TIMEOUT + Duration::from_secs((cap / (4 * 1024 * 1024)) as u64);
+        let request = match timeout(read_timeout, Self::read_request(&mut stream, cap)).await {
             Ok(Ok(req)) => req,
             Ok(Err(msg)) => {
-                let _ = Self::send_response(&mut stream, &IpcResponse::Error(msg)).await;
+                let _ = timeout(
+                    IPC_IO_TIMEOUT,
+                    Self::send_response(&mut stream, &IpcResponse::Error(msg)),
+                )
+                .await;
                 return;
             }
             Err(_) => return,
         };
-        let response = Self::dispatch(request, &sync, &shutdown).await;
-        let _ = timeout(IPC_IO_TIMEOUT, Self::send_response(&mut stream, &response)).await;
+        let is_stop = matches!(request, IpcRequest::StopDaemon);
+        let response = tokio::select! {
+            r = Self::dispatch(request, &sync, &shutdown) => r,
+            _ = shutdown.wait() => IpcResponse::Error("daemon is shutting down".into()),
+        };
+        let write_timeout = IPC_IO_TIMEOUT + Duration::from_secs((cap / (4 * 1024 * 1024)) as u64);
+        let _ = timeout(write_timeout, Self::send_response(&mut stream, &response)).await;
+        if is_stop {
+            shutdown.trigger();
+        }
     }
 
     async fn read_request<S: AsyncRead + Unpin>(
@@ -210,7 +240,7 @@ impl IpcServer {
     async fn dispatch(
         req: IpcRequest,
         sync: &Arc<SyncCoordinator>,
-        shutdown: &Shutdown,
+        _shutdown: &Shutdown,
     ) -> IpcResponse {
         match req {
             IpcRequest::GetStatus => IpcResponse::Status(sync.status(
@@ -222,11 +252,11 @@ impl IpcServer {
                 include_lan_addrs,
             } => {
                 let ttl = ttl_secs.clamp(MIN_PAIR_TTL_SECS, MAX_PAIR_TTL_SECS);
-                sync.mark_pairing_started(ttl);
                 let ticket = sync
                     .net
                     .open_pairing(Duration::from_secs(ttl), include_lan_addrs)
                     .await;
+                sync.mark_pairing_started(ttl);
                 IpcResponse::PairTicket {
                     ticket: ticket.encode(),
                     expires_in_secs: ticket.seconds_left(),
@@ -253,6 +283,7 @@ impl IpcServer {
                 match sync.net.pair_with(&ticket).await {
                     Ok(rec) => {
                         if let Err(e) = sync.persist_peer(&rec).await {
+                            sync.net.unpair(&rec.id);
                             return IpcResponse::Error(e);
                         }
                         IpcResponse::PairSuccess {
@@ -314,16 +345,25 @@ impl IpcServer {
             IpcRequest::CopyClip { text } => {
                 let bytes = text.into_bytes();
                 let len = bytes.len();
+                if len == 0 {
+                    return IpcResponse::Error("text is empty".into());
+                }
                 if len > sync.config.max_clip_bytes {
                     return IpcResponse::Error(format!(
                         "text is {len} bytes; the limit is {} bytes",
                         sync.config.max_clip_bytes
                     ));
                 }
+                let sensitive = std::str::from_utf8(&bytes)
+                    .is_ok_and(|s| klip_diff::entropy::analyze_snippet(s).is_likely_secret);
                 let driver = Arc::clone(&sync.driver);
                 let write_data = bytes.clone();
                 let write_res = tokio::task::spawn_blocking(move || {
-                    driver.write_clip(&ClipContentType::PlainTextUtf8, &write_data)
+                    driver.write_clip_flagged(
+                        &ClipContentType::PlainTextUtf8,
+                        &write_data,
+                        sensitive,
+                    )
                 })
                 .await;
                 if let Err(e) = write_res {
@@ -336,11 +376,9 @@ impl IpcServer {
                     .broadcast_local_clip(ClipContentType::PlainTextUtf8, bytes)
                     .await
                 {
-                    None => IpcResponse::Sent {
-                        bytes: len,
-                        delivered: Vec::new(),
-                        failed: Vec::new(),
-                    },
+                    None => {
+                        IpcResponse::Error("copied to local clipboard, but sync is paused".into())
+                    }
                     Some(reports) => {
                         let mut delivered = Vec::new();
                         let mut failed = Vec::new();
@@ -454,11 +492,12 @@ impl IpcServer {
                 // Change only this one setting and keep the rest of the file as it is. A file the
                 // person broke by hand (a typo) is left exactly as it is: rewriting it from the running
                 // settings would silently throw their edit away.
+                let word = if enabled { "on" } else { "off" };
                 let mut config = match klip_core::DaemonConfig::load(&sync.paths) {
                     Ok(config) => config,
                     Err(e) => {
                         return IpcResponse::Error(format!(
-                            "the setting is on for now, but config.json has a problem and was left as it is \
+                            "the setting is {word} for now, but config.json has a problem and was left as it is \
                              ({e}); fix it, then switch again"
                         ))
                     }
@@ -467,7 +506,7 @@ impl IpcServer {
                 match config.save(&sync.paths) {
                     Ok(()) => IpcResponse::ImageState(sync.image_state()),
                     Err(e) => IpcResponse::Error(format!(
-                        "the setting is on for now but config.json could not be saved: {e}"
+                        "the setting is {word} for now but config.json could not be saved: {e}"
                     )),
                 }
             }
@@ -502,10 +541,7 @@ impl IpcServer {
             IpcRequest::CancelTransfer { id } => {
                 IpcResponse::TransferCancelled(sync.cancel_transfer(id))
             }
-            IpcRequest::StopDaemon => {
-                shutdown.trigger();
-                IpcResponse::DaemonStopping
-            }
+            IpcRequest::StopDaemon => IpcResponse::DaemonStopping,
         }
     }
 
@@ -575,7 +611,10 @@ fn get_process_rss_bytes() -> u64 {
 fn is_transient_accept_error(err: &std::io::Error) -> bool {
     if matches!(
         err.kind(),
-        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
     ) {
         return true;
     }
@@ -583,6 +622,10 @@ fn is_transient_accept_error(err: &std::io::Error) -> bool {
         return code == libc::EMFILE
             || code == libc::ENFILE
             || code == libc::ECONNABORTED
+            || code == libc::ECONNRESET
+            || code == libc::EAGAIN
+            || code == libc::ENOBUFS
+            || code == libc::ENOMEM
             || code == libc::EINTR;
     }
     false

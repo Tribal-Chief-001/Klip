@@ -8,7 +8,7 @@ import android.os.Bundle
 class ShareTextActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        val text = try { intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() } catch (_: Throwable) { null }
         if (!text.isNullOrEmpty()) SendHelper.sendText(this, text)
         finish()
     }

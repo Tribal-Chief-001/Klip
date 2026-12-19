@@ -14,13 +14,23 @@ use klip_proto::ipc::{
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Remote clocks further ahead than this are refused (see `HybridLogicalClock::recv_event_bounded`).
 const MAX_CLOCK_DRIFT_MS: u64 = 5 * 60 * 1000;
 
 pub fn node_of(id: &EndpointId) -> NodeId {
     NodeId::new(*id.as_bytes())
+}
+
+fn lock_ok<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone, Copy)]
+enum PauseState {
+    Indefinite,
+    Until(Instant),
 }
 
 /// Transcode (images), classify (secrets), wrap and record in history. Pure CPU work.
@@ -31,6 +41,7 @@ fn build_payload(
     node: NodeId,
     device_name: String,
     history: &HistoryBuffer,
+    record_history: bool,
 ) -> ClipPayload {
     // Compress uncompressed bitmaps; keep the label in sync with the bytes we actually send.
     let (content_type, data) = match content_type {
@@ -45,18 +56,23 @@ fn build_payload(
     };
 
     let is_sensitive = match (&content_type, std::str::from_utf8(&data)) {
-        (ClipContentType::PlainTextUtf8, Ok(text)) => analyze_snippet(text).is_likely_secret,
+        (ClipContentType::PlainTextUtf8 | ClipContentType::HtmlContent, Ok(text)) => {
+            analyze_snippet(text).is_likely_secret
+        }
         _ => false,
     };
 
-    let payload = ClipPayload::new(content_type, data, node, hlc, is_sensitive);
-    history.push(
-        payload.id,
-        node,
-        device_name,
-        payload.content.clone(),
-        is_sensitive,
-    );
+    let payload = ClipPayload::new(content_type.clone(), data, node, hlc, is_sensitive);
+    if record_history {
+        history.push_typed(
+            payload.id,
+            node,
+            device_name,
+            Some(content_type),
+            payload.content.clone(),
+            is_sensitive,
+        );
+    }
     payload
 }
 
@@ -198,8 +214,8 @@ pub struct SyncCoordinator {
     last_applied_clip_hlc: Mutex<Option<HybridLogicalClock>>,
     pairing: Mutex<PairingUi>,
     last_errors: Mutex<HashMap<NodeId, String>>,
-    is_paused: AtomicBool,
-    pause_until_secs: AtomicU64,
+    pause_state: Mutex<Option<PauseState>>,
+    write_gen: AtomicU64,
     pub total_synced_clips: AtomicU64,
     pub last_sync_instant: Mutex<Option<Instant>>,
     /// Newest clip waiting to be sent. Only the latest matters (last write wins), so a burst of
@@ -251,8 +267,8 @@ impl SyncCoordinator {
             last_applied_clip_hlc: Mutex::new(None),
             pairing: Mutex::new(PairingUi::default()),
             last_errors: Mutex::new(HashMap::new()),
-            is_paused: AtomicBool::new(false),
-            pause_until_secs: AtomicU64::new(0),
+            pause_state: Mutex::new(None),
+            write_gen: AtomicU64::new(0),
             total_synced_clips: AtomicU64::new(0),
             last_sync_instant: Mutex::new(None),
             outbox: Mutex::new(None),
@@ -272,26 +288,34 @@ impl SyncCoordinator {
     // ------------------------------------------------------------------------------ pause
 
     pub fn pause(&self, duration_secs: u64) {
-        self.pause_until_secs
-            .store(now_secs().saturating_add(duration_secs), Ordering::SeqCst);
-        self.is_paused.store(true, Ordering::SeqCst);
+        let state = if duration_secs == 0 {
+            PauseState::Indefinite
+        } else {
+            match Instant::now().checked_add(Duration::from_secs(duration_secs.min(86_400 * 365))) {
+                Some(until) => PauseState::Until(until),
+                None => PauseState::Indefinite,
+            }
+        };
+        *lock_ok(&self.pause_state) = Some(state);
     }
 
     pub fn resume(&self) {
-        self.is_paused.store(false, Ordering::SeqCst);
-        self.pause_until_secs.store(0, Ordering::SeqCst);
+        *lock_ok(&self.pause_state) = None;
     }
 
     pub fn check_pause_status(&self) -> bool {
-        if !self.is_paused.load(Ordering::SeqCst) {
-            return false;
-        }
-        let until = self.pause_until_secs.load(Ordering::SeqCst);
-        if until > 0 && now_secs() >= until {
-            self.resume();
-            false
-        } else {
-            true
+        let mut guard = lock_ok(&self.pause_state);
+        match *guard {
+            None => false,
+            Some(PauseState::Indefinite) => true,
+            Some(PauseState::Until(until)) => {
+                if Instant::now() >= until {
+                    *guard = None;
+                    false
+                } else {
+                    true
+                }
+            }
         }
     }
 
@@ -308,8 +332,15 @@ impl SyncCoordinator {
 
     /// Keep a copied image until it is sent on purpose; the newest one wins. Not in the history yet.
     pub fn hold_image(&self, content_type: ClipContentType, data: Vec<u8>) -> Result<(), String> {
+        if data.len() > self.config.max_clip_bytes {
+            return Err(format!(
+                "image is {} bytes; the limit is {} bytes",
+                data.len(),
+                self.config.max_clip_bytes
+            ));
+        }
         let (width, height) = held_image_info(&content_type, &data)?;
-        self.pending_image.lock().unwrap().hold(PendingImage {
+        lock_ok(&self.pending_image).hold(PendingImage {
             content_type,
             data,
             width,
@@ -322,7 +353,7 @@ impl SyncCoordinator {
 
     pub fn image_state(&self) -> ImageStateInfo {
         let now = Instant::now();
-        let mut slot = self.pending_image.lock().unwrap();
+        let mut slot = lock_ok(&self.pending_image);
         ImageStateInfo {
             auto: self.auto_images(),
             waiting: slot.fresh(now).map(|i| WaitingImageInfo {
@@ -342,30 +373,37 @@ impl SyncCoordinator {
     /// Send the held image to every device and report per device. The image stays held when nobody
     /// got it (no device, all unreachable, sync paused), so the person can try again.
     pub async fn send_pending_image(&self) -> Result<Vec<DeliveryReport>, String> {
-        let image = self
-            .pending_image
-            .lock()
-            .unwrap()
+        if self.check_pause_status() {
+            return Err("sync is paused".to_string());
+        }
+        let image = lock_ok(&self.pending_image)
             .take(Instant::now())
             .ok_or_else(|| {
                 "no image is waiting to be sent (an image you copy waits for 10 minutes)"
                     .to_string()
             })?;
-        let sent = self
-            .broadcast_local_clip(image.content_type.clone(), image.data.clone())
-            .await;
-        match sent {
-            None => {
-                self.pending_image.lock().unwrap().restore(image);
-                Err("sync is paused".to_string())
-            }
-            Some(reports) => {
-                if !reports.iter().any(|r| r.result.is_ok()) {
-                    self.pending_image.lock().unwrap().restore(image);
-                }
-                Ok(reports)
-            }
+        let hlc = self.stamp_local_clip();
+        let Some(payload) = self
+            .prepare_off_thread(image.content_type.clone(), image.data.clone(), hlc, false)
+            .await
+        else {
+            lock_ok(&self.pending_image).restore(image);
+            return Err("failed to prepare image for sending".to_string());
+        };
+        let reports = self.deliver(&payload, false).await;
+        if reports.iter().any(|r| r.result.is_ok()) {
+            self.history.push_typed(
+                payload.id,
+                self.identity.node_id,
+                self.config.device_name.clone(),
+                Some(payload.content_type),
+                payload.content,
+                payload.is_sensitive,
+            );
+        } else {
+            lock_ok(&self.pending_image).restore(image);
         }
+        Ok(reports)
     }
 
     /// A small PNG of the held image (`None`) or of a stored history image. Blocking (decodes the
@@ -413,12 +451,19 @@ impl SyncCoordinator {
     }
 
     pub fn pause_remaining_secs(&self) -> u64 {
-        if self.check_pause_status() {
-            self.pause_until_secs
-                .load(Ordering::SeqCst)
-                .saturating_sub(now_secs())
-        } else {
-            0
+        let mut guard = lock_ok(&self.pause_state);
+        match *guard {
+            None => 0,
+            Some(PauseState::Indefinite) => 0,
+            Some(PauseState::Until(until)) => {
+                let now = Instant::now();
+                if now >= until {
+                    *guard = None;
+                    0
+                } else {
+                    until.saturating_duration_since(now).as_secs()
+                }
+            }
         }
     }
 
@@ -435,14 +480,14 @@ impl SyncCoordinator {
         let hlc = self.stamp_local_clip();
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            if let Some(payload) = this.prepare_off_thread(content_type, data, hlc).await {
+            if let Some(payload) = this.prepare_off_thread(content_type, data, hlc, true).await {
                 this.queue_for_sending(payload);
             }
         });
     }
 
     /// A copy captured from the OS clipboard (desktop): an image waits to be sent on purpose unless
-    /// automatic image sending is on; everything else is sent at once.
+    /// automatic image sending is on; everything else is sent at once (unless paused).
     pub fn on_local_capture(self: &Arc<Self>, content_type: ClipContentType, data: Vec<u8>) {
         if image_format_of(&content_type).is_some() && !self.auto_images() {
             if let Err(why) = self.hold_image(content_type, data) {
@@ -464,14 +509,20 @@ impl SyncCoordinator {
             return None;
         }
         let hlc = self.stamp_local_clip();
-        let payload = self.prepare_off_thread(content_type, data, hlc).await?;
+        let payload = self
+            .prepare_off_thread(content_type, data, hlc, true)
+            .await?;
         Some(self.deliver(&payload, false).await)
     }
 
     fn stamp_local_clip(&self) -> HybridLogicalClock {
-        let mut clock = self.clock.lock().unwrap();
+        self.write_gen.fetch_add(1, Ordering::SeqCst);
+        let mut clock = lock_ok(&self.clock);
         let stamp = clock.send_event();
-        *self.last_applied_clip_hlc.lock().unwrap() = Some(stamp);
+        let mut active = lock_ok(&self.last_applied_clip_hlc);
+        if active.is_none_or(|cur| stamp > cur) {
+            *active = Some(stamp);
+        }
         stamp
     }
 
@@ -481,12 +532,21 @@ impl SyncCoordinator {
         content_type: ClipContentType,
         data: Vec<u8>,
         hlc: HybridLogicalClock,
+        record_history: bool,
     ) -> Option<ClipPayload> {
         let node = self.identity.node_id;
         let device = self.config.device_name.clone();
         let history = self.history.clone();
         tokio::task::spawn_blocking(move || {
-            build_payload(content_type, data, hlc, node, device, &history)
+            build_payload(
+                content_type,
+                data,
+                hlc,
+                node,
+                device,
+                &history,
+                record_history,
+            )
         })
         .await
         .ok()
@@ -679,9 +739,10 @@ impl SyncCoordinator {
             }
         }
         let remote_hlc = payload.hlc;
+        // Validate drift bound without mutating local clock yet (avoid poisoning clock on duplicate/superseded).
         {
-            let mut clock = self.clock.lock().unwrap();
-            if clock
+            let mut probe = *lock_ok(&self.clock);
+            if probe
                 .recv_event_bounded(&remote_hlc, MAX_CLOCK_DRIFT_MS)
                 .is_err()
             {
@@ -693,12 +754,13 @@ impl SyncCoordinator {
         if self.history.get_by_id(payload.id).is_some() {
             return ClipOutcome::Applied;
         }
-        if let Some(current) = *self.last_applied_clip_hlc.lock().unwrap() {
+        if let Some(current) = *lock_ok(&self.last_applied_clip_hlc) {
             if remote_hlc <= current {
                 return ClipOutcome::Superseded; // a newer clip is already active (LWW)
             }
         }
 
+        let gen_before = self.write_gen.load(Ordering::SeqCst);
         // The platform write can block (X11 selection handshake, JNI); keep it off the async
         // workers. The payload moves into the closure and comes back for the history entry.
         let driver = Arc::clone(&self.driver);
@@ -718,8 +780,15 @@ impl SyncCoordinator {
             // Not applied, so the "active clip" bookkeeping must not claim it was.
             _ => return ClipOutcome::ClipboardUnavailable,
         };
+        if self.write_gen.load(Ordering::SeqCst) != gen_before {
+            return ClipOutcome::Superseded;
+        }
         {
-            let mut active = self.last_applied_clip_hlc.lock().unwrap();
+            let mut clock = lock_ok(&self.clock);
+            let _ = clock.recv_event_bounded(&remote_hlc, MAX_CLOCK_DRIFT_MS);
+        }
+        {
+            let mut active = lock_ok(&self.last_applied_clip_hlc);
             if active.map(|cur| remote_hlc > cur).unwrap_or(true) {
                 *active = Some(remote_hlc);
             }
@@ -731,10 +800,11 @@ impl SyncCoordinator {
             .find(|p| p.id == *from)
             .map(|p| p.name)
             .unwrap_or_else(|| sender.short_id());
-        self.history.push(
+        self.history.push_typed(
             payload.id,
             sender,
             name,
+            Some(payload.content_type),
             payload.content,
             payload.is_sensitive,
         );
@@ -753,7 +823,15 @@ impl SyncCoordinator {
     pub async fn persist_peer(&self, rec: &PeerRecord) -> Result<(), String> {
         let mut ks = self.keystore.lock().await;
         ks.add_peer(PairedPeer::new(node_of(&rec.id), rec.name.clone()));
-        ks.save(self.paths.keystore()).map_err(|e| {
+        let json =
+            zeroize::Zeroizing::new(serde_json::to_string_pretty(&*ks).map_err(|e| e.to_string())?);
+        let path = self.paths.keystore();
+        let saved = tokio::task::spawn_blocking(move || {
+            klip_crypto::identity::write_private_file(&path, json.as_bytes())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        saved.map_err(|e| {
             format!(
                 "{} is paired but the device list could not be saved: {e}",
                 rec.name
@@ -762,8 +840,8 @@ impl SyncCoordinator {
     }
 
     pub fn mark_pairing_started(&self, ttl_secs: u64) {
-        let mut ui = self.pairing.lock().unwrap();
-        ui.expires_at = Some(Instant::now() + std::time::Duration::from_secs(ttl_secs));
+        let mut ui = lock_ok(&self.pairing);
+        ui.expires_at = Instant::now().checked_add(Duration::from_secs(ttl_secs.min(86_400)));
         ui.paired_name = None;
         if let Some(old) = ui.pending.take() {
             let _ = old.respond.send(false);
@@ -845,7 +923,9 @@ impl SyncCoordinator {
                 }
                 drop(ks);
                 self.net.unpair(&one.id);
-                self.alerted.lock().unwrap().remove(&node);
+                lock_ok(&self.alerted).remove(&node);
+                lock_ok(&self.last_errors).remove(&node);
+                lock_ok(&self.file_send_locks).remove(&node);
                 // Files still moving to or from that device stop with it.
                 self.transfers.cancel_peer(node, &one.name);
                 crate::files::forget_kept_partials_of(node);
@@ -860,27 +940,64 @@ impl SyncCoordinator {
 
     // ----------------------------------------------------------------------------- status
 
-    /// Remove every linked device. Continues after a failure and reports both lists
-    /// (`removed` names, and `(name, reason)` for each failure).
+    /// Remove every linked device in a single keystore write. Continues cleanly even if empty.
     pub async fn unpair_all(&self) -> (Vec<String>, Vec<(String, String)>) {
-        let mut removed = Vec::new();
-        let mut failed = Vec::new();
-        for peer in self.net.peers() {
-            let selector = node_of(&peer.id).fingerprint();
-            match self.unpair(&selector).await {
-                Ok(name) => removed.push(name),
-                Err(reason) => failed.push((peer.name, reason)),
-            }
+        let peers = self.net.peers();
+        if peers.is_empty() {
+            return (Vec::new(), Vec::new());
         }
-        (removed, failed)
+        let mut ks = self.keystore.lock().await;
+        let old_peers = ks.peers.clone();
+        for peer in &peers {
+            ks.remove_peer(&node_of(&peer.id));
+        }
+        let json = match serde_json::to_string_pretty(&*ks) {
+            Ok(j) => zeroize::Zeroizing::new(j),
+            Err(e) => {
+                ks.peers = old_peers;
+                let msg = format!("could not serialize device list: {e}");
+                return (
+                    Vec::new(),
+                    peers.into_iter().map(|p| (p.name, msg.clone())).collect(),
+                );
+            }
+        };
+        let path = self.paths.keystore();
+        let save_res = tokio::task::spawn_blocking(move || {
+            klip_crypto::identity::write_private_file(&path, json.as_bytes())
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        if let Err(e) = save_res {
+            ks.peers = old_peers;
+            let msg = format!("could not save device list: {e}");
+            return (
+                Vec::new(),
+                peers.into_iter().map(|p| (p.name, msg.clone())).collect(),
+            );
+        }
+        drop(ks);
+        let mut removed = Vec::with_capacity(peers.len());
+        for peer in peers {
+            let node = node_of(&peer.id);
+            self.net.unpair(&peer.id);
+            lock_ok(&self.alerted).remove(&node);
+            lock_ok(&self.last_errors).remove(&node);
+            lock_ok(&self.file_send_locks).remove(&node);
+            self.transfers.cancel_peer(node, &peer.name);
+            crate::files::forget_kept_partials_of(node);
+            removed.push(peer.name);
+        }
+        (removed, Vec::new())
     }
 
     /// Put a history item back on this device's clipboard. It goes through the same driver call as a
     /// received clip, which records it in the echo shield, so it is not sent out again as a new copy.
     pub async fn copy_history_item(&self, id: [u8; 16]) -> Result<(), String> {
-        let item = self
+        let (stored_type, item) = self
             .history
-            .get_by_id(id)
+            .get_typed_by_id(id)
             .ok_or_else(|| "that clip is no longer in the history".to_string())?;
         if item.full_content.is_empty() {
             return Err(
@@ -888,10 +1005,12 @@ impl SyncCoordinator {
                     .to_string(),
             );
         }
-        let content_type = crate::history::sniff_content_type(&item.full_content);
+        let content_type =
+            stored_type.unwrap_or_else(|| crate::history::sniff_content_type(&item.full_content));
         // The history keeps whatever arrived, including bytes a peer labelled as text; check before the
         // driver decodes them as an image.
-        if let Some(format) = image_format_of(&content_type) {
+        let sniffed = crate::history::sniff_content_type(&item.full_content);
+        if let Some(format) = image_format_of(&content_type).or_else(|| image_format_of(&sniffed)) {
             klip_diff::validate_image(format, &item.full_content)?;
         }
         let driver = Arc::clone(&self.driver);
@@ -962,13 +1081,6 @@ impl SyncCoordinator {
             RelayMode::Lan => "LAN only (no third-party servers)",
         }
     }
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 #[cfg(test)]

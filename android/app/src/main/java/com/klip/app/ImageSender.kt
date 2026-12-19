@@ -53,10 +53,11 @@ object ImageSender {
 
         var bmp = decode(raw, bounds) ?: throw IOException("this is not an image Klip can read")
         try {
-            repeat(7) {
+            for (step in 0 until 7) {
                 val out = ByteArrayOutputStream()
                 bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
                 if (out.size() <= MAX_SEND_BYTES) return out.toByteArray()
+                if (step == 6) break
                 val next = Bitmap.createScaledBitmap(
                     bmp, max(1, (bmp.width * 0.75f).toInt()), max(1, (bmp.height * 0.75f).toInt()), true
                 )
@@ -64,7 +65,7 @@ object ImageSender {
                 bmp = next
             }
         } finally {
-            bmp.recycle()
+            if (!bmp.isRecycled) bmp.recycle()
         }
         throw IOException("the image is too large to send")
     }

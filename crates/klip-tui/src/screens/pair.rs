@@ -52,6 +52,8 @@ pub struct PairState {
     pub qr: Option<Vec<String>>,
     /// The window size before the app asked the terminal to grow for the QR code.
     pub orig_size: Option<(u16, u16)>,
+    /// The terminal size we last requested, so a manual user resize cancels auto-shrink.
+    pub requested_size: Option<(u16, u16)>,
 }
 
 impl Default for PairState {
@@ -72,6 +74,7 @@ impl Default for PairState {
             awaiting_paired_until_ms: 0,
             qr: None,
             orig_size: None,
+            requested_size: None,
         }
     }
 }
@@ -123,7 +126,9 @@ fn request_room(app: &mut AppState) {
     if app.pair.orig_size.is_none() {
         app.pair.orig_size = Some(app.size);
     }
-    app.resize_request = Some((c.max(nc), r.max(nr)));
+    let req = (c.max(nc), r.max(nr));
+    app.pair.requested_size = Some(req);
+    app.resize_request = Some(req);
 }
 
 pub fn text_focus(app: &AppState) -> bool {
@@ -188,6 +193,7 @@ pub fn on_leave(app: &mut AppState, fx: &mut Vec<Effect>) {
     }
     app.pair.join_focus = false;
     // Give the window back its size if the app made it bigger for the QR code.
+    app.pair.requested_size = None;
     if let Some(o) = app.pair.orig_size.take() {
         app.resize_request = Some(o);
     }
@@ -207,6 +213,9 @@ pub fn on_daemon_down(app: &mut AppState) {
 pub fn on_tick(app: &mut AppState, fx: &mut Vec<Effect>) {
     if app.pair.awaiting_paired_until_ms > 0 && app.mono_ms >= app.pair.awaiting_paired_until_ms {
         app.pair.awaiting_paired_until_ms = 0;
+        app.pair.ours = false;
+        app.pair.ticket = None;
+        app.pair.qr = None;
         app.pair.result = Some(PairResult::Failed(
             "The other device did not finish linking. Check its screen and try again.".to_string(),
         ));
@@ -420,6 +429,9 @@ fn join_key(app: &mut AppState, k: KeyEvent, fx: &mut Vec<Effect>) {
 }
 
 fn submit_join(app: &mut AppState, fx: &mut Vec<Effect>) {
+    if app.pair.joining {
+        return;
+    }
     let raw = app.pair.join.text();
     let ticket = raw
         .trim()
@@ -529,14 +541,14 @@ fn show(app: &AppState, theme: &Theme, f: &mut Frame, area: Rect) {
     // The text that goes with the code, wrapped to `cols`.
     let text_lines = |cols: usize| -> Vec<Line<'static>> {
         let mut v = head.clone();
-        v.push(Line::from(Span::styled(
-            "Ticket (single use):",
-            theme.st_dim(),
-        )));
+        v.push(Line::from(Span::styled("Ticket:", theme.st_dim())));
         let ticket = clean(&t.ticket);
-        for c in ticket.as_bytes().chunks(cols.saturating_sub(2).max(1)) {
+        let chunk_w = cols.saturating_sub(2).max(1);
+        let chars: Vec<char> = ticket.chars().collect();
+        for c in chars.chunks(chunk_w) {
+            let line: String = c.iter().collect();
             v.push(Line::from(Span::styled(
-                format!("  {}", String::from_utf8_lossy(c)),
+                format!("  {line}"),
                 theme.st_signal(),
             )));
         }

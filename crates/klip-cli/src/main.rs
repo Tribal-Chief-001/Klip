@@ -1,17 +1,21 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use klip_cli::client::{ClientError, DaemonClient};
 use klip_cli::ops::{log_tail, request_cap, spawn_daemon_process, unpair_all_compat, Spawned};
-use klip_cli::ui::{print_history, print_pair_card, print_pair_request, print_status_card};
+use klip_cli::ui::{
+    print_history, print_pair_card, print_pair_request, print_status_card, sanitize_terminal,
+};
 use klip_daemon::config::DaemonConfig;
 use klip_daemon::engine::DaemonEngine;
-use klip_proto::ipc::{IpcRequest, IpcResponse, TransferInfo, TransferState, CAP_FILE_FOLDERS};
+use klip_proto::ipc::{
+    IpcRequest, IpcResponse, TransferInfo, TransferState, CAP_FILE_FOLDERS, IPC_PROTOCOL_VERSION,
+};
 use owo_colors::OwoColorize;
 use std::io::IsTerminal;
 use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "klip")]
+#[command(name = "klip", version)]
 #[command(about = "klip: end-to-end encrypted clipboard sync between your own devices", long_about = None)]
 struct Cli {
     #[command(subcommand)]
@@ -36,10 +40,10 @@ enum Commands {
         /// Ticket shown by the other device (starts with "klip1")
         ticket: Option<String>,
         /// Put this device's LAN addresses in the ticket (bigger QR, works without internet)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "ticket")]
         lan: bool,
         /// How long the ticket stays valid, in seconds (30-600)
-        #[arg(long, default_value = "120")]
+        #[arg(long, default_value = "120", conflicts_with = "ticket")]
         ttl: u64,
     },
     /// Remove a linked device (by name or by the start of its fingerprint), or all of them with --all
@@ -51,7 +55,7 @@ enum Commands {
         #[arg(long)]
         all: bool,
         /// Do not ask for confirmation (with --all)
-        #[arg(short, long)]
+        #[arg(short, long, requires = "all")]
         yes: bool,
     },
     /// Pause synchronisation
@@ -106,7 +110,7 @@ enum Commands {
     },
     /// Install the auto-start service for your OS
     InstallService,
-    /// The tray icon (Linux): start it, or make it start when you log in
+    /// The tray icon (Linux, macOS, Windows): start it, or make it start when you log in
     Tray {
         #[command(subcommand)]
         action: Option<TrayAction>,
@@ -258,8 +262,8 @@ fn describe(t: &TransferInfo) -> String {
     };
     format!(
         "{arrow} {}  {} ({})",
-        t.peer,
-        t.name,
+        sanitize_terminal(&t.peer),
+        sanitize_terminal(&t.name),
         klip_daemon::human_size(t.size)
     )
 }
@@ -277,27 +281,60 @@ async fn send_files(
     let mut started: Vec<TransferInfo> = Vec::new();
     let mut problems = 0;
     for file in &files {
+        match std::fs::symlink_metadata(file) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                eprintln!(
+                    "{} {}: symbolic links are not sent directly",
+                    "✗".red().bold(),
+                    sanitize_terminal(&file.display().to_string())
+                );
+                problems += 1;
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!(
+                    "{} {}: {e}",
+                    "✗".red().bold(),
+                    sanitize_terminal(&file.display().to_string())
+                );
+                problems += 1;
+                continue;
+            }
+        }
         // The daemon is another process with its own working directory: it gets absolute paths only.
         let abs = match std::fs::canonicalize(file) {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("{} {}: {e}", "✗".red().bold(), file.display());
+                eprintln!(
+                    "{} {}: {e}",
+                    "✗".red().bold(),
+                    sanitize_terminal(&file.display().to_string())
+                );
                 problems += 1;
                 continue;
             }
         };
         if abs.is_dir() {
             // An older daemon would try to open the folder as one file: ask it first.
-            let caps =
-                match DaemonClient::send_request(&IpcRequest::Hello { client_protocol: 2 }).await {
-                    Ok(IpcResponse::Hello(h)) => Some(h.capabilities),
-                    _ => None,
-                };
+            let caps = match DaemonClient::for_current_user()
+                .request(
+                    &IpcRequest::Hello {
+                        client_protocol: IPC_PROTOCOL_VERSION,
+                    },
+                    klip_cli::client::OLD_DAEMON_REQUEST_CAP,
+                )
+                .await
+            {
+                Ok(IpcResponse::Hello(h)) => Some(h.capabilities),
+                Err(ClientError::Down(e)) => return Err(e.into()),
+                _ => None,
+            };
             if folder_needs_restart(caps.as_deref()) {
                 eprintln!(
-                    "{} {}: the running Klip is older and cannot send folders. Restart it: systemctl --user restart klip.service (or klip stop && klip start)",
+                    "{} {}: the running Klip is older and cannot send folders. Restart it: klip stop && klip start",
                     "✗".red().bold(),
-                    file.display()
+                    sanitize_terminal(&file.display().to_string())
                 );
                 problems += 1;
                 continue;
@@ -340,7 +377,7 @@ async fn send_files(
                     "{} {}: {}",
                     "✗".red().bold(),
                     describe(t),
-                    t.error.as_deref().unwrap_or("failed")
+                    sanitize_terminal(t.error.as_deref().unwrap_or("failed"))
                 );
                 problems += 1;
             }
@@ -362,12 +399,18 @@ async fn send_files(
 async fn wait_for(started: &[TransferInfo]) -> AnyResult<usize> {
     let tty = std::io::stderr().is_terminal();
     let begun = std::time::Instant::now();
-    let mut first_done: Option<u64> = None;
+    let total_size: u64 = started
+        .iter()
+        .map(|t| t.size)
+        .fold(0u64, u64::saturating_add);
+    let mut initial_done: Option<u64> = None;
     let mut reported = std::collections::HashSet::new();
+    let mut finished_bytes: u64 = 0;
     let mut failed = 0;
     while reported.len() < started.len() {
         let all = get_transfers().await?;
-        let mut moved = 0;
+        let mut active_done: u64 = 0;
+        let mut active_name: Option<String> = None;
         for s in started {
             if reported.contains(&s.id) {
                 continue;
@@ -388,17 +431,9 @@ async fn wait_for(started: &[TransferInfo]) -> AnyResult<usize> {
                 continue;
             };
             if is_running(t) {
-                moved += t.done;
-                if tty {
-                    let pct = percent(t);
-                    let base = *first_done.get_or_insert(t.done);
-                    let rate = (moved.saturating_sub(base)) as f64
-                        / begun.elapsed().as_secs_f64().max(0.001);
-                    eprint!(
-                        "\r\x1b[2K{}  {pct}%  {}/s",
-                        t.name,
-                        klip_daemon::human_size(rate as u64)
-                    );
+                active_done = active_done.saturating_add(t.done);
+                if active_name.is_none() {
+                    active_name = Some(sanitize_terminal(&t.name));
                 }
                 continue;
             }
@@ -406,13 +441,30 @@ async fn wait_for(started: &[TransferInfo]) -> AnyResult<usize> {
                 eprint!("\r\x1b[2K");
             }
             reported.insert(t.id);
+            finished_bytes = finished_bytes.saturating_add(t.done);
             match t.state {
                 TransferState::Done => println!("{} {}", "✓".green().bold(), describe(t)),
                 _ => {
                     failed += 1;
-                    let why = t.error.as_deref().unwrap_or("cancelled");
+                    let why = sanitize_terminal(t.error.as_deref().unwrap_or("cancelled"));
                     eprintln!("{} {}: {why}", "✗".red().bold(), describe(t));
                 }
+            }
+        }
+        if tty {
+            if let Some(name) = active_name {
+                let done_all = finished_bytes.saturating_add(active_done);
+                let base = *initial_done.get_or_insert(done_all);
+                let pct = (done_all.saturating_mul(100))
+                    .checked_div(total_size)
+                    .unwrap_or(100)
+                    .min(100);
+                let rate =
+                    done_all.saturating_sub(base) as f64 / begun.elapsed().as_secs_f64().max(0.001);
+                eprint!(
+                    "\r\x1b[2K{name}  {pct}%  {}/s",
+                    klip_daemon::human_size(rate as u64)
+                );
             }
         }
         if reported.len() < started.len() {
@@ -422,13 +474,20 @@ async fn wait_for(started: &[TransferInfo]) -> AnyResult<usize> {
     Ok(failed)
 }
 
+fn full_hex_id(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 async fn transfers_command(cancel: Option<String>) -> AnyResult<()> {
     let list = get_transfers().await?;
     if let Some(prefix) = cancel {
-        let prefix = prefix.to_lowercase();
+        let prefix = prefix.trim().to_lowercase();
+        if prefix.is_empty() {
+            return Err("transfer id prefix cannot be empty".into());
+        }
         let hits: Vec<&TransferInfo> = list
             .iter()
-            .filter(|t| is_running(t) && short_id(&t.id).starts_with(&prefix))
+            .filter(|t| is_running(t) && full_hex_id(&t.id).starts_with(&prefix))
             .collect();
         return match hits.as_slice() {
             [t] => match rpc_hint(IpcRequest::CancelTransfer { id: t.id }).await? {
@@ -439,7 +498,11 @@ async fn transfers_command(cancel: Option<String>) -> AnyResult<()> {
                 IpcResponse::TransferCancelled(false) => Err("that transfer has just ended".into()),
                 other => Err(format!("unexpected reply: {other:?}").into()),
             },
-            [] => Err(format!("no running transfer has an id starting with \"{prefix}\"").into()),
+            [] => Err(format!(
+                "no running transfer has an id starting with \"{}\"",
+                sanitize_terminal(&prefix)
+            )
+            .into()),
             _ => Err("more than one running transfer matches; type more of the id".into()),
         };
     }
@@ -452,7 +515,10 @@ async fn transfers_command(cancel: Option<String>) -> AnyResult<()> {
             TransferState::Active => format!("{}%", percent(t)),
             TransferState::Done => "done".to_string(),
             TransferState::Cancelled => "stopped".to_string(),
-            TransferState::Failed => format!("failed: {}", t.error.as_deref().unwrap_or("unknown")),
+            TransferState::Failed => format!(
+                "failed: {}",
+                sanitize_terminal(t.error.as_deref().unwrap_or("unknown"))
+            ),
         };
         println!("{}  {}  {state}", short_id(&t.id), describe(t));
     }
@@ -467,14 +533,18 @@ fn print_sent(bytes: usize, delivered: &[String], failed: &[(String, String)]) -
         );
     }
     for name in delivered {
-        println!("{} Sent {bytes} B to {}", "✓".green().bold(), name.bold());
+        println!(
+            "{} Sent {bytes} B to {}",
+            "✓".green().bold(),
+            sanitize_terminal(name).bold()
+        );
     }
     for (name, why) in failed {
         println!(
             "{} {} did not receive it: {}",
             "✗".red().bold(),
-            name.bold(),
-            why
+            sanitize_terminal(name).bold(),
+            sanitize_terminal(why)
         );
     }
     if delivered.is_empty() && !failed.is_empty() {
@@ -628,21 +698,13 @@ async fn run(cli: Cli) -> AnyResult<()> {
             },
         },
         Commands::Send { text } => {
+            let client = DaemonClient::for_current_user();
+            let cap = request_cap(&client).await;
             let text = if text == "-" {
-                use std::io::Read;
-                if std::io::stdin().is_terminal() {
-                    eprintln!("Reading the text from the terminal; finish with Ctrl-D.");
-                }
-                let mut buf = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut buf)
-                    .map_err(|e| format!("cannot read standard input as text: {e}"))?;
-                buf
+                read_stdin_capped(cap)?
             } else {
                 text
             };
-            let client = DaemonClient::for_current_user();
-            let cap = request_cap(&client).await;
             let reply = client
                 .request(&IpcRequest::SendClip { text }, cap)
                 .await
@@ -658,24 +720,12 @@ async fn run(cli: Cli) -> AnyResult<()> {
             }
         }
         Commands::Copy { text } => {
-            let text = match text {
-                Some(t) if t != "-" => t,
-                _ => {
-                    use std::io::Read;
-                    if std::io::stdin().is_terminal() {
-                        eprintln!(
-                            "Reading the text from the terminal; finish with Ctrl-D (Ctrl-Z on Windows)."
-                        );
-                    }
-                    let mut buf = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut buf)
-                        .map_err(|e| format!("cannot read standard input as text: {e}"))?;
-                    buf
-                }
-            };
             let client = DaemonClient::for_current_user();
             let cap = request_cap(&client).await;
+            let text = match text {
+                Some(t) if t != "-" => t,
+                _ => read_stdin_capped(cap)?,
+            };
             let reply = client
                 .request(&IpcRequest::CopyClip { text }, cap)
                 .await
@@ -694,7 +744,7 @@ async fn run(cli: Cli) -> AnyResult<()> {
                                 println!(
                                     "{} Copied and sent {bytes} B to {}",
                                     "✓".green().bold(),
-                                    name.bold()
+                                    sanitize_terminal(name).bold()
                                 );
                             }
                         }
@@ -703,12 +753,23 @@ async fn run(cli: Cli) -> AnyResult<()> {
                         eprintln!(
                             "{} {} did not receive it: {}",
                             "✗".red().bold(),
-                            name.bold(),
-                            why
+                            sanitize_terminal(name).bold(),
+                            sanitize_terminal(why)
                         );
                     }
+                    if delivered.is_empty() && !failed.is_empty() {
+                        return Err("could not reach any linked device".into());
+                    }
                 }
-                IpcResponse::Error(e) => return Err(e.into()),
+                IpcResponse::Error(e) => {
+                    if e.contains("Deserialization") || e.contains("variant") {
+                        return Err(format!(
+                            "{e}. If the running daemon is older than this klip, restart it: klip stop && klip start"
+                        )
+                        .into());
+                    }
+                    return Err(e.into());
+                }
                 other => return Err(format!("unexpected reply: {other:?}").into()),
             }
         }
@@ -721,7 +782,17 @@ async fn run(cli: Cli) -> AnyResult<()> {
                 .await
                 .map_err(|e| e.to_string())?;
             match reply {
-                IpcResponse::ClipboardContent { data, .. } => {
+                IpcResponse::ClipboardContent { content_type, data } => {
+                    let is_binary = !content_type.starts_with("text/")
+                        || data.contains(&0)
+                        || std::str::from_utf8(&data).is_err();
+                    if is_binary && std::io::stdout().is_terminal() {
+                        return Err(format!(
+                            "clipboard holds binary data ({content_type}, {} B); redirect stdout to a file or pipe to inspect it",
+                            data.len()
+                        )
+                        .into());
+                    }
                     if let Err(e) = std::io::stdout().write_all(&data) {
                         if e.kind() != std::io::ErrorKind::BrokenPipe {
                             return Err(format!("failed to write to stdout: {e}").into());
@@ -847,10 +918,14 @@ async fn pair_host(lan: bool, ttl: u64) -> AnyResult<()> {
     print_pair_card(&ticket, &fp, expires, lan);
 
     let mut asked = false;
+    let mut approved_at: Option<std::time::Instant> = None;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                let _ = rpc(IpcRequest::PairCancel).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    rpc(IpcRequest::PairCancel),
+                ).await;
                 println!("\n{}", "Pairing cancelled.".yellow());
                 return Ok(());
             }
@@ -861,7 +936,11 @@ async fn pair_host(lan: bool, ttl: u64) -> AnyResult<()> {
             other => return Err(format!("unexpected reply: {other:?}").into()),
         };
         if let Some(name) = info.paired {
-            println!("{} Linked with {}", "✓".green().bold(), name.bold());
+            println!(
+                "{} Linked with {}",
+                "✓".green().bold(),
+                sanitize_terminal(&name).bold()
+            );
             return Ok(());
         }
         if let Some(p) = &info.pending {
@@ -871,18 +950,50 @@ async fn pair_host(lan: bool, ttl: u64) -> AnyResult<()> {
                 let yes = confirm("Approve this device? [y/N] ").await;
                 rpc(IpcRequest::PairDecide { accept: yes }).await?;
                 if !yes {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), rpc(IpcRequest::PairCancel))
+                            .await;
                     println!("{}", "Declined.".yellow());
                     return Ok(());
                 }
+                approved_at = Some(std::time::Instant::now());
             }
         } else if !info.window_open {
             if asked {
-                continue; // approved; waiting for the "paired" notice
+                if approved_at
+                    .map(|t| t.elapsed() < Duration::from_secs(15))
+                    .unwrap_or(false)
+                {
+                    continue; // approved; briefly waiting for the "paired" notice
+                }
+                return Err(
+                    "pairing closed after approval before the peer confirmed; try again".into(),
+                );
             }
             println!("{}", "Pairing window closed without a device.".yellow());
             return Ok(());
         }
     }
+}
+
+fn read_stdin_capped(cap: usize) -> AnyResult<String> {
+    use std::io::Read;
+    if std::io::stdin().is_terminal() {
+        eprintln!("Reading the text from the terminal; finish with Ctrl-D (Ctrl-Z on Windows).");
+    }
+    let limit = (cap as u64).saturating_add(1);
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take(limit)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("cannot read standard input: {e}"))?;
+    if raw.len() > cap {
+        return Err(format!(
+            "the text exceeds what one request can carry (at most {cap} bytes); send it as a file with `klip send-file`"
+        )
+        .into());
+    }
+    String::from_utf8(raw).map_err(|e| format!("cannot read standard input as text: {e}").into())
 }
 
 async fn confirm(prompt: &str) -> bool {
@@ -910,7 +1021,7 @@ async fn unpair_all(yes: bool) -> AnyResult<()> {
     if !yes {
         let names = peers
             .iter()
-            .map(|p| p.name.as_str())
+            .map(|p| sanitize_terminal(&p.name))
             .collect::<Vec<_>>()
             .join(", ");
         let prompt = format!(
@@ -926,13 +1037,18 @@ async fn unpair_all(yes: bool) -> AnyResult<()> {
         .await
         .map_err(|e: ClientError| e.to_string())?;
     for name in &removed {
-        println!("{} Removed {}", "✓".green().bold(), name.bold());
+        println!(
+            "{} Removed {}",
+            "✓".green().bold(),
+            sanitize_terminal(name).bold()
+        );
     }
     for (name, why) in &failed {
         eprintln!(
-            "{} could not remove {}: {why}",
+            "{} could not remove {}: {}",
             "error:".red().bold(),
-            name.bold()
+            sanitize_terminal(name).bold(),
+            sanitize_terminal(why)
         );
     }
     if failed.is_empty() {
@@ -947,15 +1063,23 @@ async fn history_clear(yes: bool) -> AnyResult<()> {
         println!("{}", "Cancelled.".yellow());
         return Ok(());
     }
-    match DaemonClient::send_request(&IpcRequest::ClearHistory).await {
+    match DaemonClient::for_current_user()
+        .request(
+            &IpcRequest::ClearHistory,
+            klip_cli::client::OLD_DAEMON_REQUEST_CAP,
+        )
+        .await
+    {
         Ok(IpcResponse::HistoryCleared) => {
             println!("{} History cleared.", "✓".green().bold());
             Ok(())
         }
-        Ok(IpcResponse::Error(e)) | Err(e) => Err(format!(
+        Err(ClientError::Down(e)) => Err(e.into()),
+        Ok(IpcResponse::Error(e)) => Err(format!(
             "could not clear the history ({e}). If the running daemon is older than this klip, restart it: klip stop && klip start"
         )
         .into()),
+        Err(e) => Err(format!("could not clear the history ({e})").into()),
         Ok(other) => Err(format!("unexpected reply: {other:?}").into()),
     }
 }

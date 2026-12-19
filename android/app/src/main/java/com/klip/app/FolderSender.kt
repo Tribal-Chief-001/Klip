@@ -100,7 +100,10 @@ object FolderSender {
                 val started = rows.count { it.state != TransferStateView.FAILED }
                 val skipped = if (plan.skipped > 0) " (${plan.skipped} skipped: cloud-only or unknown size)" else ""
                 toast(app, "Klip: sending ${plan.files.size} files to ${rows.filter { it.state != TransferStateView.FAILED }.joinToString { it.peer }}$skipped")
-                if (started > 0) waitUntilDone(engine)
+                if (started > 0) {
+                    val ids = rows.filter { it.state != TransferStateView.FAILED }.map { it.id }.toSet()
+                    waitUntilDone(engine, ids)
+                }
             } catch (e: Throwable) {
                 toast(app, "Klip: ${e.message}")
             }
@@ -109,15 +112,17 @@ object FolderSender {
         }
     }
 
-    /** The grant must outlive the send: look once in a while until no outgoing transfer is left. */
-    private fun waitUntilDone(engine: uniffi.klip_android.KlipEngine) {
+    /** The grant must outlive the send: look once in a while until this folder's transfers finish. */
+    private fun waitUntilDone(engine: uniffi.klip_android.KlipEngine, ids: Set<ByteArray>) {
         while (true) {
             Thread.sleep(2000)
             // The engine was stopped or replaced meanwhile: nothing is left to wait for.
             if (KlipRuntime.engine !== engine) return
             val running = try {
-                engine.transfers().any {
-                    it.outgoing && (it.state == TransferStateView.WAITING || it.state == TransferStateView.ACTIVE)
+                engine.transfers().any { t ->
+                    t.outgoing &&
+                        (t.state == TransferStateView.WAITING || t.state == TransferStateView.ACTIVE) &&
+                        ids.any { it.contentEquals(t.id) }
                 }
             } catch (e: Throwable) {
                 false
@@ -138,18 +143,20 @@ object FolderSender {
         val out = ArrayList<FolderWalk.Child>()
         ctx.contentResolver.query(uri, cols, null, null, null)?.use { c ->
             // A provider may return more columns, in another order, than were asked for: read them by name.
-            val id = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val name = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val mime = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            val size = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
-            val flagsAt = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_FLAGS)
+            val id = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val name = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mime = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val size = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            val flagsAt = c.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
+            if (id < 0) return@use
             while (c.moveToNext()) {
-                val flags = c.getInt(flagsAt)
+                val docId = c.getString(id) ?: continue
+                val flags = if (flagsAt >= 0 && !c.isNull(flagsAt)) c.getInt(flagsAt) else 0
                 out += FolderWalk.Child(
-                    id = c.getString(id),
-                    name = c.getString(name) ?: "file",
-                    isDir = c.getString(mime) == DocumentsContract.Document.MIME_TYPE_DIR,
-                    size = if (c.isNull(size)) -1 else c.getLong(size),
+                    id = docId,
+                    name = if (name >= 0) (c.getString(name) ?: "file") else "file",
+                    isDir = mime >= 0 && c.getString(mime) == DocumentsContract.Document.MIME_TYPE_DIR,
+                    size = if (size >= 0 && !c.isNull(size)) c.getLong(size) else -1L,
                     virtual = flags and DocumentsContract.Document.FLAG_VIRTUAL_DOCUMENT != 0,
                 )
             }

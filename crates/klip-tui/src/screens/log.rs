@@ -69,6 +69,18 @@ pub fn on_enter(app: &mut AppState, fx: &mut Vec<Effect>) {
     tail(app, fx);
 }
 
+pub fn on_leave(app: &mut AppState) {
+    app.log.filtering = false;
+}
+
+pub fn paste(app: &mut AppState, text: &str) {
+    if app.log.filtering {
+        let one: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        app.log.filter.insert_str(&one);
+        app.log.scroll_back = 0;
+    }
+}
+
 pub fn on_tick(app: &mut AppState, fx: &mut Vec<Effect>) {
     if app.screen == Screen::Log && app.mono_ms.saturating_sub(app.clock.log_ms) >= TAIL_EVERY_MS {
         tail(app, fx);
@@ -85,11 +97,23 @@ pub fn on_chunk(app: &mut AppState, res: Result<LogChunk, String>) {
             }
             app.log.missing = c.missing;
             app.log.error = None;
+            let mut added = 0usize;
             for l in c.text.lines() {
                 app.log.lines.push_back(strip_ansi(l));
+                added += 1;
             }
+            let mut dropped = 0usize;
             while app.log.lines.len() > MAX_LINES {
                 app.log.lines.pop_front();
+                dropped += 1;
+            }
+            if !app.log.follow && !c.reset {
+                app.log.scroll_back = app
+                    .log
+                    .scroll_back
+                    .saturating_add(added)
+                    .min(app.log.lines.len().saturating_sub(1));
+                let _ = dropped;
             }
             app.log.offset = Some(c.new_offset);
         }
@@ -177,7 +201,11 @@ pub fn view(app: &AppState, theme: &Theme, f: &mut Frame, area: Rect) {
     let title = if app.log.filter.is_empty() && !app.log.filtering {
         title
     } else {
-        format!("{title}· search “{}” ", one_line(&app.log.filter.text()))
+        let cursor = if app.log.filtering { "▎" } else { "" };
+        format!(
+            "{title}· search “{}{cursor}” ",
+            one_line(&app.log.filter.text())
+        )
     };
     let block = Block::bordered()
         .title(Span::styled(title, theme.st_title()))

@@ -165,13 +165,38 @@ impl SyncCoordinator {
                     conn.finished().await;
                     return;
                 }
+                if me.check_pause_status() {
+                    incoming
+                        .reject(RejectCode::Paused, "Klip is paused on this device")
+                        .await;
+                    conn.finished().await;
+                    return;
+                }
                 let peer = me.peer_name(&from);
                 let policy = me.file_policy();
-                // Kept partial files older than a day go whenever a transfer starts, not only when the daemon does.
-                let sweep_dir = policy.dir.clone();
-                tokio::task::spawn_blocking(move || {
-                    crate::files::sweep_partials(&sweep_dir, PARTIAL_MAX_AGE)
-                });
+                // Throttle automatic partial sweeps (at most once every 10 minutes).
+                static LAST_SWEEP_SECS: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let prev = LAST_SWEEP_SECS.load(std::sync::atomic::Ordering::Relaxed);
+                if now_s.saturating_sub(prev) >= 600
+                    && LAST_SWEEP_SECS
+                        .compare_exchange(
+                            prev,
+                            now_s,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    let sweep_dir = policy.dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::files::sweep_partials(&sweep_dir, PARTIAL_MAX_AGE)
+                    });
+                }
                 let node = node_of(&from);
                 if let Ok(path) =
                     receive_incoming_from(incoming, &peer, Some(node), &policy, &me.transfers).await
@@ -242,6 +267,9 @@ impl SyncCoordinator {
             None => peers,
             Some(wanted) => {
                 let wanted = wanted.trim();
+                if wanted.is_empty() {
+                    return Err("tell me which device to send to".to_string());
+                }
                 let hits: Vec<_> = peers
                     .into_iter()
                     .filter(|p| {
@@ -250,10 +278,15 @@ impl SyncCoordinator {
                                 && norm(&node_of(&p.id).fingerprint()).starts_with(&norm(wanted)))
                     })
                     .collect();
-                if hits.is_empty() {
-                    return Err(format!("no paired device matches '{wanted}'"));
+                match hits.len() {
+                    0 => return Err(format!("no paired device matches '{wanted}'")),
+                    1 => hits,
+                    n => {
+                        return Err(format!(
+                            "'{wanted}' is ambiguous ({n} devices); use more of the fingerprint"
+                        ))
+                    }
                 }
-                hits
             }
         };
         let connected = self
@@ -310,6 +343,21 @@ impl SyncCoordinator {
         for peer in targets {
             if !connected.contains(&peer.id) {
                 answers.push(Err(format!("{} is not connected right now", peer.name)));
+                continue;
+            }
+            if self
+                .transfers
+                .list()
+                .iter()
+                .filter(|t| {
+                    t.direction == TransferDirection::Sending && t.state == TransferState::Waiting
+                })
+                .count()
+                >= MAX_WAITING_SENDS
+            {
+                answers.push(Err(format!(
+                    "{MAX_WAITING_SENDS} files are already waiting to be sent; let some finish first"
+                )));
                 continue;
             }
             let mut id = [0u8; 16];
@@ -463,11 +511,10 @@ impl SyncCoordinator {
         let mut busy_tries = 0;
         loop {
             // The device is gone or too old: every other file would fail the same way (after a long wait).
-            let mut streams = self
-                .net
-                .open_file_stream(peer_id)
-                .await
-                .map_err(|e| FolderFail::Stop(e.to_string()))?;
+            let mut streams = tokio::select! {
+                res = self.net.open_file_stream(peer_id) => res.map_err(|e| FolderFail::Stop(e.to_string()))?,
+                _ = token.cancelled() => return Err(FolderFail::File(FileError::Cancelled)),
+            };
             if streams.version() < 2 {
                 streams.close();
                 return Err(FolderFail::Stop(
@@ -603,8 +650,40 @@ impl SyncCoordinator {
                 // A resume that ends "damaged" (the kept partial was not the same bytes any more) is tried once more
                 // from zero with a key nobody has seen.
                 let mut fresh_key = false;
+                let shared_serial = prepared.take_serial();
                 loop {
-                    match me.net.open_file_stream(peer_id).await {
+                    // For shared Open files (Android FD), take the turn BEFORE opening a QUIC stream
+                    // so Peer 2 does not sit idle waiting for Peer 1 and time out on the receiver.
+                    let _shared_turn = match shared_serial.clone() {
+                        Some(m) => {
+                            tokio::select! {
+                                g = m.lock_owned() => Some(g),
+                                _ = token.cancelled() => {
+                                    me.transfers.finish(
+                                        id,
+                                        TransferState::Cancelled,
+                                        Some("cancelled".into()),
+                                        None,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    let opened = tokio::select! {
+                        r = me.net.open_file_stream(peer_id) => r,
+                        _ = token.cancelled() => {
+                            me.transfers.finish(
+                                id,
+                                TransferState::Cancelled,
+                                Some("cancelled".into()),
+                                None,
+                            );
+                            return;
+                        }
+                    };
+                    match opened {
                         Ok(mut streams) => {
                             let (result, resumed) = send_attempt(
                                 &mut prepared,

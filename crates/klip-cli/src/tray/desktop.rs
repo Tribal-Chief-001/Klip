@@ -33,12 +33,23 @@ fn icon_ink() -> [u8; 3] {
     [0, 0, 0]
 }
 
-/// Windows: a plain icon, light on a dark taskbar and dark on a light one (read from the registry).
+/// Windows: a plain icon, light on a dark taskbar and dark on a light one (read from the registry, cached 60 s).
 #[cfg(windows)]
 const ICON_SIZE: u32 = 32;
 #[cfg(windows)]
 fn icon_ink() -> [u8; 3] {
     use std::os::windows::process::CommandExt;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<Option<([u8; 3], Instant)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ink, at)) = *guard {
+            if at.elapsed() < Duration::from_secs(60) {
+                return ink;
+            }
+        }
+    }
     let out = std::process::Command::new("reg")
         .args([
             "query",
@@ -52,7 +63,11 @@ fn icon_ink() -> [u8; 3] {
     let light = out
         .and_then(|o| raster::parse_reg_dword(&String::from_utf8_lossy(&o.stdout)))
         .map(|v| v != 0);
-    raster::ink_for_taskbar(light)
+    let ink = raster::ink_for_taskbar(light);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((ink, Instant::now()));
+    }
+    ink
 }
 
 fn icon_for(summary: &Summary) -> Result<Icon, String> {
@@ -80,17 +95,28 @@ fn set_icon(tray: &TrayIcon, icon: Icon) {
     let _ = tray.set_icon(Some(icon));
 }
 
-/// `&` would become an access key in a menu label.
+/// `&` would become an access key in a Windows menu label; macOS renders it literally.
 fn escape(text: &str) -> String {
-    text.replace('&', "&&")
+    #[cfg(windows)]
+    {
+        text.replace('&', "&&")
+    }
+    #[cfg(not(windows))]
+    {
+        text.to_string()
+    }
 }
 
-fn items(entries: &[Entry]) -> Result<Vec<Box<dyn IsMenuItem>>, String> {
+fn items(entries: &[Entry], next_label_id: &mut u32) -> Result<Vec<Box<dyn IsMenuItem>>, String> {
     let mut out: Vec<Box<dyn IsMenuItem>> = Vec::new();
     for entry in entries {
         let item: Box<dyn IsMenuItem> = match entry {
             Entry::Separator => Box::new(PredefinedMenuItem::separator()),
-            Entry::Label(text) => Box::new(MenuItem::with_id("label", escape(text), false, None)),
+            Entry::Label(text) => {
+                let id = format!("label:{}", *next_label_id);
+                *next_label_id += 1;
+                Box::new(MenuItem::with_id(id, escape(text), false, None))
+            }
             Entry::Item {
                 label,
                 enabled,
@@ -113,7 +139,7 @@ fn items(entries: &[Entry]) -> Result<Vec<Box<dyn IsMenuItem>>, String> {
                 None,
             )),
             Entry::Submenu { label, items: sub } => {
-                let inner = items(sub)?;
+                let inner = items(sub, next_label_id)?;
                 let refs: Vec<&dyn IsMenuItem> = inner.iter().map(|i| i.as_ref()).collect();
                 Box::new(
                     Submenu::with_items(escape(label), true, &refs).map_err(|e| e.to_string())?,
@@ -126,7 +152,8 @@ fn items(entries: &[Entry]) -> Result<Vec<Box<dyn IsMenuItem>>, String> {
 }
 
 fn menu_for(summary: &Summary) -> Result<Menu, String> {
-    let all = items(&menu_plan(summary))?;
+    let mut next_label_id = 0u32;
+    let all = items(&menu_plan(summary), &mut next_label_id)?;
     let refs: Vec<&dyn IsMenuItem> = all.iter().map(|i| i.as_ref()).collect();
     Menu::with_items(&refs).map_err(|e| e.to_string())
 }
@@ -138,7 +165,18 @@ fn tooltip(summary: &Summary) -> String {
     } else {
         format!("{}\n{body}", summary.title)
     };
-    text.chars().take(120).collect()
+    // Windows Shell_NotifyIcon caps szTip at 128 UTF-16 code units (including NUL).
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in text.chars() {
+        let len = ch.len_utf16();
+        if units + len > 127 {
+            break;
+        }
+        out.push(ch);
+        units += len;
+    }
+    out
 }
 
 fn apply(tray: &TrayIcon, summary: &Summary) {
@@ -224,9 +262,10 @@ pub fn run(
                     apply(icon, &summary);
                 }
             }
-            // The problem is already the first line of the menu.
-            Event::UserEvent(UserEvent::Out(Out::Problem(_)))
-            | Event::UserEvent(UserEvent::Wake) => {}
+            Event::UserEvent(UserEvent::Out(Out::Problem(text))) => {
+                klip_daemon::notify::say(&text);
+            }
+            Event::UserEvent(UserEvent::Wake) => {}
             Event::UserEvent(UserEvent::Exit) => *flow = ControlFlow::Exit,
             Event::UserEvent(UserEvent::Menu(e)) => match Action::from_id(&e.id.0) {
                 Some(Action::Quit) => *flow = ControlFlow::Exit,

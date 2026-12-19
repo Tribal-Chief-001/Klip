@@ -57,6 +57,17 @@ impl CoreEngine {
         config.validate()?;
         let (keystore, identity) = KeyStore::load_or_create(paths.keystore(), &config.device_name)
             .map_err(|e| format!("Failed to load keystore: {e}"))?;
+        Self::start_with_keystore(config, paths, driver, keystore, identity).await
+    }
+
+    pub async fn start_with_keystore(
+        config: DaemonConfig,
+        paths: KlipPaths,
+        driver: Arc<dyn ClipboardDriver>,
+        keystore: KeyStore,
+        identity: klip_crypto::DeviceIdentity,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        config.validate()?;
         let identity = Arc::new(identity);
 
         let trusted: Vec<PeerRecord> = keystore
@@ -85,6 +96,7 @@ impl CoreEngine {
         };
         let (net, net_events) = KlipNode::start(net_cfg, identity.seed(), trusted).await?;
         if node_of(&net.id()) != identity.node_id {
+            net.shutdown().await;
             return Err("internal error: device id and network id differ".into());
         }
 
@@ -121,6 +133,8 @@ impl CoreEngine {
     pub async fn stop(&self) {
         self.shutdown.trigger();
         self.sync.cancel_pairing();
+        // Close the network endpoint first so no new transfers arrive while draining.
+        self.sync.net.shutdown().await;
         // Let running transfers remove their partial files before the process can end.
         self.sync.transfers.cancel_all();
         for _ in 0..40 {
@@ -129,9 +143,8 @@ impl CoreEngine {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        self.sync.net.shutdown().await;
         if let Some(pump) = self.pump.lock().await.take() {
-            pump.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
         }
     }
 }

@@ -101,6 +101,10 @@ impl LinuxClipboardDriver {
                         let fp = compute_fingerprint(text.as_bytes(), &local_node);
                         echo_shield.init_baseline(fp);
                     }
+                } else if let Ok(img) = cb.get_image() {
+                    if !klip_diff::too_many_pixels(img.width as u32, img.height as u32) {
+                        echo_shield.record_read_raw_image(img.width, img.height, &img.bytes);
+                    }
                 }
             }
         }
@@ -125,7 +129,7 @@ pub fn detect_linux_environment() -> PlatformEnvironment {
         .unwrap_or_default()
         .to_lowercase();
 
-    if session_type == "wayland" {
+    if session_type == "wayland" || env::var_os("WAYLAND_DISPLAY").is_some() {
         if current_desktop.contains("gnome") {
             PlatformEnvironment::LinuxGnomeMutter
         } else {
@@ -282,19 +286,33 @@ impl ClipboardDriver for LinuxClipboardDriver {
         // The echo shield must know what the clipboard will hold *before* the write, or the change
         // event could be read as a new copy. It also must match what `read_clip` will see.
         match content_type {
-            ClipContentType::PlainTextUtf8
-            | ClipContentType::HtmlContent
-            | ClipContentType::CustomMime(_) => {
+            ClipContentType::PlainTextUtf8 | ClipContentType::CustomMime(_) => {
                 let text = String::from_utf8_lossy(data);
-                self.echo_shield
-                    .record_injection(compute_fingerprint(text.as_bytes(), &self.local_node));
+                let fp = compute_fingerprint(text.as_bytes(), &self.local_node);
+                self.echo_shield.record_injection(fp);
                 use arboard::SetExtLinux;
                 let mut op = cb.set();
                 if sensitive {
                     op = op.exclude_from_history();
                 }
-                op.text(text)
-                    .map_err(|e| PlatformError::BackendUnavailable(e.to_string()))?;
+                if let Err(e) = op.text(text) {
+                    self.echo_shield.rollback_injection(&fp);
+                    return Err(PlatformError::BackendUnavailable(e.to_string()));
+                }
+            }
+            ClipContentType::HtmlContent => {
+                let html = String::from_utf8_lossy(data);
+                let fp = compute_fingerprint(html.as_bytes(), &self.local_node);
+                self.echo_shield.record_injection(fp);
+                use arboard::SetExtLinux;
+                let mut op = cb.set();
+                if sensitive {
+                    op = op.exclude_from_history();
+                }
+                if let Err(e) = op.html(html.as_ref(), Some(html.as_ref())) {
+                    self.echo_shield.rollback_injection(&fp);
+                    return Err(PlatformError::BackendUnavailable(e.to_string()));
+                }
             }
             ClipContentType::ImagePng | ClipContentType::ImageWebP => {
                 let (width, height, rgba) =
@@ -303,8 +321,8 @@ impl ClipboardDriver for LinuxClipboardDriver {
                 // the incoming bytes (a WebP, or a PNG from another encoder, would never match).
                 let png = klip_diff::rgba_to_png(width, height, &rgba)
                     .map_err(PlatformError::BackendUnavailable)?;
-                self.echo_shield
-                    .record_injection(compute_fingerprint(&png, &self.local_node));
+                let fp = compute_fingerprint(&png, &self.local_node);
+                self.echo_shield.record_injection(fp);
                 self.echo_shield
                     .record_injected_raw_image(width as usize, height as usize, &rgba);
                 use arboard::SetExtLinux;
@@ -312,12 +330,14 @@ impl ClipboardDriver for LinuxClipboardDriver {
                 if sensitive {
                     op = op.exclude_from_history();
                 }
-                op.image(ImageData {
+                if let Err(e) = op.image(ImageData {
                     width: width as usize,
                     height: height as usize,
                     bytes: Cow::Owned(rgba),
-                })
-                .map_err(|e| PlatformError::BackendUnavailable(e.to_string()))?;
+                }) {
+                    self.echo_shield.rollback_injection(&fp);
+                    return Err(PlatformError::BackendUnavailable(e.to_string()));
+                }
             }
         }
 

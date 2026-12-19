@@ -65,7 +65,9 @@ async fn fetch(client: &DaemonClient) -> Option<Summary> {
         .await
     {
         summary.files = super::model::transfer_line(&rows);
-        summary.can_send_file = super::picker_available();
+        summary.can_send_file = tokio::task::spawn_blocking(super::picker_available)
+            .await
+            .unwrap_or(false);
     }
     Some(summary)
 }
@@ -181,17 +183,33 @@ async fn perform(client: &DaemonClient, action: Action) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())?
         }
-        Action::OpenFolder => super::open_folder(&receive_folder()),
+        Action::OpenFolder => {
+            let folder = receive_folder();
+            tokio::task::spawn_blocking(move || super::open_folder(&folder))
+                .await
+                .map_err(|e| e.to_string())?
+        }
         Action::SendFile => {
             let paths = tokio::task::spawn_blocking(super::pick_files)
                 .await
                 .map_err(|e| e.to_string())??;
             let mut problems = Vec::new();
             for path in paths {
-                match call(IpcRequest::SendFile { path, to: None }).await? {
-                    IpcResponse::TransfersStarted(_) => {}
-                    IpcResponse::Error(e) => problems.push(e),
-                    other => problems.push(format!("unexpected reply: {other:?}")),
+                match call(IpcRequest::SendFile { path, to: None }).await {
+                    Ok(IpcResponse::TransfersStarted(list)) => {
+                        for t in list {
+                            if let Some(err) = t.error {
+                                problems.push(format!(
+                                    "{}: {}",
+                                    t.peer,
+                                    super::model::plain_error(&err)
+                                ));
+                            }
+                        }
+                    }
+                    Ok(IpcResponse::Error(e)) => problems.push(e),
+                    Ok(other) => problems.push(format!("unexpected reply: {other:?}")),
+                    Err(e) => problems.push(e),
                 }
             }
             problems.first().map_or(Ok(()), |p| Err(p.clone()))
@@ -332,7 +350,7 @@ pub async fn run(mut cmds: UnboundedReceiver<Cmd>, out: UnboundedSender<Out>) {
         if have_picture {
             let mut view = base.clone();
             view.problem = problem.as_ref().map(|(text, _)| text.clone());
-            if last.as_ref() != Some(&view) {
+            if !last.as_ref().is_some_and(|l| l.same_structure(&view)) {
                 if out.send(Out::Summary(view.clone())).is_err() {
                     break;
                 }

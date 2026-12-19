@@ -81,7 +81,7 @@ fn random_reply(rng: &mut StdRng) -> Reply {
             )
         })
         .collect();
-    match rng.gen_range(0..24) {
+    match rng.gen_range(0..33) {
         0..=2 => Reply::Status(Ok(sample_status(peers))),
         3 => Reply::Status(Err(ApiError::DaemonDown)),
         4 => Reply::Status(Err(ApiError::Timeout(15))),

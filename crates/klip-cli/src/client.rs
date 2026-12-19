@@ -57,6 +57,8 @@ fn timeout_for(req: &IpcRequest) -> Duration {
     match req {
         IpcRequest::PairJoin { .. } => PAIR_JOIN_TIMEOUT,
         IpcRequest::SendPendingImage => SHARE_IMAGE_TIMEOUT,
+        IpcRequest::SendFile { .. } | IpcRequest::PasteClip => Duration::from_secs(60),
+        IpcRequest::GetHistory { .. } => Duration::from_secs(30),
         IpcRequest::SendClip { text } | IpcRequest::CopyClip { text } => {
             DEFAULT_TIMEOUT + Duration::from_secs((text.len() / (256 * 1024)) as u64)
         }
@@ -133,11 +135,18 @@ impl DaemonClient {
                 "Klip daemon is not running. Launch it with `klip start`.".to_string(),
             ));
         }
-        let stream = UnixStream::connect(&self.sock).await.map_err(|_| {
-            ClientError::Down(
-                "Klip daemon is not running or not responding. Launch it with `klip start`."
-                    .to_string(),
-            )
+        let stream = UnixStream::connect(&self.sock).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                ClientError::Io(
+                    "Permission denied accessing the Klip control socket (is Klip running as another user?)"
+                        .to_string(),
+                )
+            } else {
+                ClientError::Down(
+                    "Klip daemon is not running or not responding. Launch it with `klip start`."
+                        .to_string(),
+                )
+            }
         })?;
         Self::talk(stream, req, max_request_bytes).await
     }

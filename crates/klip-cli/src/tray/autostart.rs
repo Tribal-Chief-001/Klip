@@ -63,7 +63,10 @@ fn write_entry(path: &Path, text: &str) -> Result<(), String> {
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     fs::write(&tmp, text)
         .and_then(|()| fs::rename(&tmp, path))
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("{}: {e}", path.display())
+        })
 }
 
 pub fn install_autostart(path: &Path, exe: &str) -> Result<(), String> {
@@ -245,9 +248,11 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 #[cfg(windows)]
 fn reg(args: &[&str]) -> Result<std::process::Output, String> {
+    use std::os::windows::process::CommandExt;
     std::process::Command::new("reg")
         .args(args)
         .stdin(std::process::Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
         .map_err(|e| format!("cannot run reg.exe: {e}"))
 }
@@ -350,10 +355,10 @@ pub fn uninstall() -> Result<bool, String> {
             ));
         }
         let out = reg(&["delete", RUN_KEY, "/v", "KlipTray", "/f"])?;
-        if let Some(vbs) = login_script_path() {
-            let _ = fs::remove_file(vbs); // the script only ever held Klip's own start line
-        }
         return if out.status.success() {
+            if let Some(vbs) = login_script_path() {
+                let _ = fs::remove_file(vbs); // the script only ever held Klip's own start line
+            }
             Ok(true)
         } else {
             Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
@@ -373,7 +378,7 @@ pub fn installed() -> bool {
     }
     #[cfg(windows)]
     {
-        return reg(&["query", RUN_KEY, "/v", "KlipTray"]).is_ok_and(|o| o.status.success());
+        return current_run_value().is_some_and(|v| run_value_is_klips(&v));
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {

@@ -17,6 +17,8 @@ pub const RELATIVE_ENTROPY: f64 = 0.85;
 /// Kept for callers that want a quick whole-snippet score.
 pub const MIN_SENSITIVE_LENGTH: usize = MIN_TOKEN_LEN;
 
+const MAX_SCAN_BYTES: usize = 64 * 1024;
+
 const CONTEXT_WORDS: [&str; 9] = [
     "password",
     "passwd",
@@ -84,11 +86,22 @@ fn achievable_entropy(token: &str) -> f64 {
 }
 
 fn looks_like_url_or_path(token: &str) -> bool {
-    token.contains("://")
+    let bytes = token.as_bytes();
+    let win_path = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    token.starts_with("http://")
+        || token.starts_with("https://")
+        || token.starts_with("ftp://")
+        || token.starts_with("file://")
+        || token.starts_with("ssh://")
+        || token.contains("://")
         || token.starts_with('/')
         || token.starts_with("./")
+        || token.starts_with("../")
         || token.starts_with("~/")
-        || token.matches('/').count() >= 3
+        || win_path
 }
 
 /// Is this single token random-looking enough to be a credential?
@@ -118,31 +131,89 @@ fn known_format(token: &str) -> Option<&'static str> {
     {
         return Some("AWS Access Key ID");
     }
-    if token.starts_with("ghp_")
+    if (token.starts_with("ghp_")
         || token.starts_with("gho_")
         || token.starts_with("ghs_")
-        || token.starts_with("github_pat_")
+        || token.starts_with("ghu_")
+        || token.starts_with("ghr_")
+        || token.starts_with("github_pat_"))
+        && token.len() >= 20
     {
         return Some("GitHub token");
     }
-    if token.starts_with("sk_live_")
+    if token.starts_with("glpat-") && token.len() >= 20 {
+        return Some("GitLab token");
+    }
+    if (token.starts_with("sk_live_")
         || token.starts_with("sk_test_")
-        || token.starts_with("rk_live_")
+        || token.starts_with("rk_live_"))
+        && token.len() >= 20
     {
         return Some("Stripe secret key");
+    }
+    if (token.starts_with("sk-proj-") || token.starts_with("sk-ant-")) && token.len() >= 24 {
+        return Some("API secret key");
+    }
+    if token.starts_with("AIza") && token.len() >= 35 {
+        return Some("Google API key");
+    }
+    if (token.starts_with("npm_") || token.starts_with("pypi-")) && token.len() >= 24 {
+        return Some("Package registry token");
     }
     if token.starts_with("eyJ") && token.matches('.').count() == 2 && token.len() > 30 {
         return Some("JSON Web Token (JWT)");
     }
-    if token.starts_with("xoxb-") || token.starts_with("xoxp-") || token.starts_with("xapp-") {
+    if (token.starts_with("xoxb-") || token.starts_with("xoxp-") || token.starts_with("xapp-"))
+        && token.len() >= 20
+    {
         return Some("Slack token");
     }
     None
 }
 
+fn line_has_context(line_lower: &str) -> bool {
+    CONTEXT_WORDS.iter().any(|w| {
+        let mut search = line_lower;
+        while let Some(idx) = search.find(w) {
+            let after = &search[idx + w.len()..];
+            // Require a boundary / assignment separator near the keyword so prose words
+            // like "tokenizer" or "secretarial" do not trigger false positives.
+            let before_ok = idx == 0 || !search.as_bytes()[idx - 1].is_ascii_alphanumeric();
+            let after_ok = after.starts_with(|c: char| !c.is_ascii_alphabetic());
+            if (before_ok && after_ok) || after.starts_with('=') || after.starts_with(':') {
+                return true;
+            }
+            search = after;
+        }
+        false
+    })
+}
+
+fn split_tokens(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '=' | ':' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+    })
+    .filter(|t| !t.is_empty())
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Analyze a clip's text. Never panics; empty text is simply "not secret".
 pub fn analyze_snippet(text: &str) -> EntropyAnalysis {
-    let trimmed = text.trim();
+    let trimmed = truncate_utf8(text.trim(), MAX_SCAN_BYTES);
     let score = calculate_shannon_entropy(trimmed.as_bytes());
     if trimmed.is_empty() {
         return EntropyAnalysis {
@@ -152,7 +223,9 @@ pub fn analyze_snippet(text: &str) -> EntropyAnalysis {
         };
     }
 
-    if trimmed.contains("-----BEGIN") && trimmed.contains("PRIVATE KEY-----") {
+    if trimmed.contains("-----BEGIN")
+        && (trimmed.contains("PRIVATE KEY-----") || trimmed.contains("PGP PRIVATE KEY BLOCK-----"))
+    {
         return EntropyAnalysis {
             score,
             is_likely_secret: true,
@@ -160,46 +233,33 @@ pub fn analyze_snippet(text: &str) -> EntropyAnalysis {
         };
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    let context = CONTEXT_WORDS.iter().any(|w| lower.contains(w));
-
-    let tokens = || {
-        trimmed
-            .split(|c: char| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        '=' | ':'
-                            | '"'
-                            | '\''
-                            | ','
-                            | ';'
-                            | '('
-                            | ')'
-                            | '['
-                            | ']'
-                            | '{'
-                            | '}'
-                            | '<'
-                            | '>'
-                    )
-            })
-            .filter(|t| !t.is_empty())
-    };
-
-    for token in tokens() {
-        if let Some(pattern) = known_format(token) {
-            return EntropyAnalysis {
-                score,
-                is_likely_secret: true,
-                detected_pattern: Some(pattern),
-            };
+    let mut found_random = false;
+    for line in trimmed.lines() {
+        let lower_line = line.to_ascii_lowercase();
+        let line_ctx = line_has_context(&lower_line);
+        let mut prev_was_context = false;
+        for token in split_tokens(line) {
+            if let Some(pattern) = known_format(token) {
+                return EntropyAnalysis {
+                    score,
+                    is_likely_secret: true,
+                    detected_pattern: Some(pattern),
+                };
+            }
+            let tok_ctx = line_ctx && prev_was_context;
+            if !found_random
+                && random_looking(token, tok_ctx || (line_ctx && line.contains(['=', ':'])))
+            {
+                found_random = true;
+            }
+            let tok_lower = token.to_ascii_lowercase();
+            prev_was_context = CONTEXT_WORDS.iter().any(|w| tok_lower.contains(w));
         }
     }
-    let is_likely_secret = tokens().any(|t| random_looking(t, context));
+
     EntropyAnalysis {
         score,
-        is_likely_secret,
+        is_likely_secret: found_random,
         detected_pattern: None,
     }
 }

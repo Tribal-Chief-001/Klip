@@ -51,7 +51,7 @@ Anyone who can run commands **as you** on your computer can read your clipboard 
 
 ## On the phone
 
-Klip asks for: internet; notifications (the status notification); camera (only to scan the pairing QR code); battery exemption (so it isn't frozen); boot-complete (to restart after a reboot). No access to contacts, messages, photos, location or accounts, and **no Accessibility service**. It reads the clipboard only when you tap something (Share, the tile, the button).
+Klip asks for: internet; notifications (the status notification); camera (only to scan the pairing QR code); battery exemption (so it isn't frozen); boot-complete (to restart after a reboot); wake lock (held briefly only during active file transfers); exact alarm (optional, for the heartbeat watchdog); and an **optional** notification listener strictly as a keep-alive anchor on aggressive OEMs like Vivo FuntouchOS 15 (it ignores every notification callback and never reads, logs, stores, or transmits any notifications). No access to contacts, messages, photos, location or accounts, and **no Accessibility service**. It reads the clipboard only when you tap something (Share, the tile, the button) or if you explicitly start the optional adb/root helper.
 
 ## Reporting a security problem
 

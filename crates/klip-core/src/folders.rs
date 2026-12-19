@@ -146,7 +146,7 @@ fn visit(dir: &Path, rel: &mut Vec<String>, out: &mut Walked) -> Result<(), Stri
             if out.entries.len() >= MAX_FILES {
                 return Err(format!("the folder has more than {MAX_FILES} files"));
             }
-            out.total += meta.len();
+            out.total = out.total.saturating_add(meta.len());
             let index = out.entries.len();
             out.entries.push(FolderEntry {
                 name: sanitize_file_name(&child.file_name().to_string_lossy()),
@@ -167,6 +167,9 @@ fn visit(dir: &Path, rel: &mut Vec<String>, out: &mut Walked) -> Result<(), Stri
 /// already exists must be a plain folder: a file or a symlink there is refused, so nothing is ever created
 /// through a link.
 pub fn place_in_folder(top: &Path, rel: &[String]) -> io::Result<PathBuf> {
+    if fs::symlink_metadata(top)?.file_type().is_symlink() {
+        return Err(io::Error::other("a link is where the top folder should be"));
+    }
     let mut dir = top.to_path_buf();
     for part in rel {
         dir.push(sanitize_file_name(part));
@@ -193,6 +196,8 @@ struct Batch {
 
 type BatchKey = (Vec<u8>, [u8; 16]);
 
+const MAX_BATCHES: usize = 256;
+
 /// The receiver's memory of folder sends: `(device, batch id)` to the new top folder made for it.
 #[derive(Default)]
 pub struct BatchBook {
@@ -218,7 +223,7 @@ impl BatchBook {
         top: &str,
         base: &Path,
     ) -> io::Result<PathBuf> {
-        let mut map = self.batches.lock().unwrap();
+        let mut map = self.batches.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, b| {
             let idle = b.active == 0 && now.saturating_duration_since(b.last_used) > BATCH_IDLE;
             if idle {
@@ -229,12 +234,22 @@ impl BatchBook {
         let key = (device.to_vec(), batch);
         if let Some(b) = map.get_mut(&key) {
             // Whoever moves received files away may have removed the emptied folder since the last file.
-            if !b.dir.exists() {
-                fs::create_dir_all(&b.dir)?;
+            match fs::symlink_metadata(&b.dir) {
+                Ok(m) if m.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(io::Error::other(
+                        "a file or a link is where the folder should be",
+                    ))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&b.dir)?,
+                Err(e) => return Err(e),
             }
             b.last_used = now;
             b.active += 1;
             return Ok(b.dir.clone());
+        }
+        if map.len() >= MAX_BATCHES {
+            return Err(io::Error::other("too many folder transfers are active"));
         }
         let dir = new_top_folder(base, &sanitize_file_name(top))?;
         map.insert(
@@ -257,7 +272,7 @@ impl BatchBook {
         if let Some(b) = self
             .batches
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get_mut(&(device.to_vec(), batch))
         {
             b.active = b.active.saturating_sub(1);
@@ -268,7 +283,7 @@ impl BatchBook {
     /// A file of this send failed. The folders made for it that are still empty (it never got a file) are taken
     /// away, and when that was the whole top folder the send is forgotten.
     pub fn failed(&self, device: &[u8], batch: [u8; 16]) {
-        let mut map = self.batches.lock().unwrap();
+        let mut map = self.batches.lock().unwrap_or_else(|e| e.into_inner());
         let key = (device.to_vec(), batch);
         if let Some(b) = map.get_mut(&key) {
             b.active = b.active.saturating_sub(1);
@@ -282,8 +297,11 @@ impl BatchBook {
     }
 }
 
-/// Remove `dir` and every folder under it that holds no file at all, deepest first. Files are never touched.
+/// Remove `dir` and every folder under it that holds no file at all, deepest first. Files and symlinks are never touched.
 fn prune_empty(dir: &Path) {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
     if let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
             if e.file_type().is_ok_and(|t| t.is_dir()) {

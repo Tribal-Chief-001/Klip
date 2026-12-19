@@ -24,13 +24,36 @@ async fn next_summary(
     }
 }
 
+struct EnvGuard {
+    old: Option<std::ffi::OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl EnvGuard {
+    fn set(val: &std::path::Path) -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("KLIP_CONFIG_DIR");
+        std::env::set_var("KLIP_CONFIG_DIR", val);
+        Self { old, _lock: lock }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.old {
+            Some(v) => std::env::set_var("KLIP_CONFIG_DIR", v),
+            None => std::env::remove_var("KLIP_CONFIG_DIR"),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_picture_follows_the_daemon_from_stopped_to_running_and_commands_reach_it() {
-    // This file's other test never reads the environment, so changing it here cannot race it.
     let nobody = std::env::temp_dir().join(format!("klip-ctl-nobody-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&nobody);
     std::fs::create_dir_all(&nobody).unwrap();
-    std::env::set_var("KLIP_CONFIG_DIR", &nobody);
+    let _env = EnvGuard::set(&nobody);
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (out_tx, mut out_rx) = unbounded_channel();
     let controller = tokio::spawn(run(cmd_rx, out_tx));

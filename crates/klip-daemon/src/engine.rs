@@ -44,29 +44,36 @@ impl DaemonEngine {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         config.validate()?;
         let lock = InstanceLock::acquire(&paths)?;
+        let mut preloaded = None;
         let driver: Arc<dyn ClipboardDriver> = match driver {
             Some(d) => d,
             None => {
-                // The driver needs the device id, which lives in the keystore the core creates.
-                let (_ks, identity) = klip_crypto::identity::KeyStore::load_or_create(
+                // Load the keystore once and reuse it inside CoreEngine::start_with_keystore.
+                let (ks, identity) = klip_crypto::identity::KeyStore::load_or_create(
                     paths.keystore(),
                     &config.device_name,
                 )
                 .map_err(|e| format!("Failed to load keystore: {e}"))?;
-                // KLIP_CLIPBOARD=memory runs without touching the OS clipboard (headless servers,
-                // demos, tests of the real binary): clips are still synced and kept in history.
-                if std::env::var("KLIP_CLIPBOARD").as_deref() == Ok("memory") {
-                    Arc::new(klip_platform::memory::MemoryClipboardDriver::new(
-                        identity.node_id,
-                    ))
-                } else {
-                    Arc::from(create_default_driver(identity.node_id))
-                }
+                let d: Arc<dyn ClipboardDriver> =
+                    if std::env::var("KLIP_CLIPBOARD").as_deref() == Ok("memory") {
+                        Arc::new(klip_platform::memory::MemoryClipboardDriver::new(
+                            identity.node_id,
+                        ))
+                    } else {
+                        Arc::from(create_default_driver(identity.node_id))
+                    };
+                preloaded = Some((ks, identity));
+                d
             }
         };
-        let core = CoreEngine::start(config.clone(), paths.clone(), driver)
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+        let core = match preloaded {
+            Some((ks, identity)) => {
+                CoreEngine::start_with_keystore(config.clone(), paths.clone(), driver, ks, identity)
+                    .await
+            }
+            None => CoreEngine::start(config.clone(), paths.clone(), driver).await,
+        }
+        .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
         Ok(Self {
             config,
             paths,
@@ -91,8 +98,11 @@ impl DaemonEngine {
             loop {
                 gate.recapture.store(false, Ordering::SeqCst);
                 let driver = Arc::clone(&sync.driver);
-                if let Ok(Ok(Some(captured))) =
-                    tokio::task::spawn_blocking(move || driver.read_clip()).await
+                if let Ok(Ok(Ok(Some(captured)))) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::task::spawn_blocking(move || driver.read_clip()),
+                )
+                .await
                 {
                     sync.on_local_capture(captured.content_type, captured.data);
                 }
@@ -118,26 +128,31 @@ impl DaemonEngine {
     pub async fn run(self: &Arc<Self>) -> Result<(), Box<dyn std::error::Error>> {
         // Control socket first, so a failure is reported instead of leaving a deaf daemon.
         let ipc = IpcServer::new(Arc::clone(&self.sync), Arc::clone(&self.shutdown));
-        #[cfg(unix)]
-        let ipc_task = {
-            let listener = ipc.bind()?;
-            tokio::spawn(async move { ipc.serve(listener).await })
+        let mut ipc_task = {
+            #[cfg(unix)]
+            {
+                let listener = ipc.bind()?;
+                tokio::spawn(async move { ipc.serve(listener).await })
+            }
+            #[cfg(windows)]
+            {
+                let (security, first) = ipc.bind_pipe()?;
+                tokio::spawn(async move { ipc.serve_pipe(security, first).await })
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                tokio::spawn(async move { drop(ipc) })
+            }
         };
-        #[cfg(windows)]
-        let ipc_task = {
-            let (security, first) = ipc.bind_pipe()?;
-            tokio::spawn(async move { ipc.serve_pipe(security, first).await })
-        };
-        #[cfg(not(any(unix, windows)))]
-        let ipc_task = tokio::spawn(async move { drop(ipc) });
 
         // With an OS change notification (X11 XFIXES) the clipboard is read only when it changes;
-        // the slow timer is just a safety net. Without one, poll at the configured interval.
+        // the slow timer is just a safety net. Without one (or if watcher dies), poll regularly.
         let mut changes = self.sync.driver.change_signal();
+        let fast_poll = Duration::from_millis(self.config.poll_interval_ms);
         let poll_period = if changes.is_some() {
             Duration::from_secs(30)
         } else {
-            Duration::from_millis(self.config.poll_interval_ms)
+            fast_poll
         };
         let mut poll = interval(poll_period);
         poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -145,13 +160,15 @@ impl DaemonEngine {
         let mut prune = interval(Duration::from_secs(600));
         prune.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut stop_signals = StopSignals::new();
+        let mut ipc_failed = false;
 
         loop {
+            let mut watcher_died = false;
             let notified = async {
                 match changes.as_mut() {
                     Some(rx) => {
                         if rx.changed().await.is_err() {
-                            std::future::pending::<()>().await; // watcher died: timer still polls
+                            watcher_died = true;
                         }
                     }
                     None => std::future::pending::<()>().await,
@@ -159,8 +176,23 @@ impl DaemonEngine {
             };
             tokio::select! {
                 _ = poll.tick() => self.capture_clipboard(),
-                _ = notified => self.capture_clipboard(),
+                _ = notified => {
+                    if watcher_died {
+                        changes = None;
+                        poll = interval(fast_poll);
+                        poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                    } else {
+                        self.capture_clipboard();
+                    }
+                }
                 _ = prune.tick() => self.sync.history.prune_expired(),
+                _ = &mut ipc_task => {
+                    if !self.shutdown.is_triggered() {
+                        ipc_failed = true;
+                        self.shutdown.trigger();
+                    }
+                    break;
+                }
                 _ = self.shutdown.wait() => break,
                 _ = stop_signals.recv() => {
                     self.shutdown.trigger();
@@ -170,15 +202,22 @@ impl DaemonEngine {
         }
 
         self.core.stop().await;
-        let _ = ipc_task.await;
+        if !ipc_failed {
+            let _ = ipc_task.await;
+        }
+        if ipc_failed {
+            return Err("IPC control server stopped unexpectedly".into());
+        }
         Ok(())
     }
 }
 
-/// Ctrl+C and (on Unix) SIGTERM, which is what `systemctl stop` and launchd send.
+/// Ctrl+C and (on Unix) SIGTERM / SIGHUP, which is what `systemctl stop` and launchd send.
 struct StopSignals {
     #[cfg(unix)]
     term: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    hup: Option<tokio::signal::unix::Signal>,
 }
 
 impl StopSignals {
@@ -186,6 +225,8 @@ impl StopSignals {
         Self {
             #[cfg(unix)]
             term: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok(),
+            #[cfg(unix)]
+            hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok(),
         }
     }
 
@@ -196,6 +237,12 @@ impl StopSignals {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = async {
                     match self.term.as_mut() {
+                        Some(sig) => { sig.recv().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+                _ = async {
+                    match self.hup.as_mut() {
                         Some(sig) => { sig.recv().await; }
                         None => std::future::pending::<()>().await,
                     }

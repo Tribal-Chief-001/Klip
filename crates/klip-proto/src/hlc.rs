@@ -25,8 +25,10 @@ impl NodeId {
         hex
     }
 
-    /// Human-comparable fingerprint of the key (e.g. `K7QM-2XPA-9DTF`), 15 bits per group of
-    /// BLAKE3(key). Meant for eyeballing two screens, not as a security boundary by itself.
+    /// Human-comparable fingerprint of the key (e.g. `K7QM-2XPA-9DTF`), derived from the first
+    /// 6 bytes (48 bits) of BLAKE3(key) encoded as 12 Base32 characters (two 5-bit slices per byte
+    /// overlap on bits 3-4 for backwards compatibility with existing paired devices). Meant for
+    /// eyeballing two screens, not as a security boundary by itself.
     pub fn fingerprint(&self) -> String {
         const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
         let digest = blake3::hash(&self.0);
@@ -85,8 +87,11 @@ impl HybridLogicalClock {
         if now > self.physical_time_ms {
             self.physical_time_ms = now;
             self.logical_counter = 0;
+        } else if self.logical_counter == u32::MAX {
+            self.physical_time_ms = self.physical_time_ms.saturating_add(1);
+            self.logical_counter = 0;
         } else {
-            self.logical_counter = self.logical_counter.saturating_add(1);
+            self.logical_counter += 1;
         }
         *self
     }
@@ -105,32 +110,33 @@ impl HybridLogicalClock {
                 ahead_ms: remote.physical_time_ms - now,
             });
         }
-        let local_wall_time = now;
-        let mut clamped_remote = *remote;
-        let max_local = self.physical_time_ms.max(local_wall_time);
-        if clamped_remote.physical_time_ms > max_local {
-            clamped_remote.physical_time_ms = max_local;
-        }
-        Ok(self.recv_event(&clamped_remote))
+        Ok(self.recv_event(remote))
     }
 
-    /// Advance clock on receiving a remote message's HLC.
+    /// Advance clock on receiving a remote message's HLC (preserving strict HLC causality).
     pub fn recv_event(&mut self, remote: &HybridLogicalClock) -> Self {
         let now = current_time_ms();
-        let max_physical = self.physical_time_ms.max(remote.physical_time_ms).max(now);
+        let mut max_physical = self.physical_time_ms.max(remote.physical_time_ms).max(now);
 
-        if max_physical == self.physical_time_ms && max_physical == remote.physical_time_ms {
-            self.logical_counter = self
-                .logical_counter
-                .max(remote.logical_counter)
-                .saturating_add(1);
-        } else if max_physical == self.physical_time_ms {
-            self.logical_counter = self.logical_counter.saturating_add(1);
-        } else if max_physical == remote.physical_time_ms {
-            self.logical_counter = remote.logical_counter.saturating_add(1);
-        } else {
-            self.logical_counter = 0;
-        }
+        let base_logical =
+            if max_physical == self.physical_time_ms && max_physical == remote.physical_time_ms {
+                Some(self.logical_counter.max(remote.logical_counter))
+            } else if max_physical == self.physical_time_ms {
+                Some(self.logical_counter)
+            } else if max_physical == remote.physical_time_ms {
+                Some(remote.logical_counter)
+            } else {
+                None
+            };
+
+        self.logical_counter = match base_logical {
+            None => 0,
+            Some(u32::MAX) => {
+                max_physical = max_physical.saturating_add(1);
+                0
+            }
+            Some(c) => c + 1,
+        };
 
         self.physical_time_ms = max_physical;
         *self
@@ -199,16 +205,40 @@ mod tests {
             local, before,
             "a rejected timestamp must not move our clock"
         );
-        // A slightly-ahead peer (within tolerance) is accepted without dragging local physical clock.
+        // A slightly-ahead peer (within tolerance) is accepted and preserves HLC causality.
         let mut near = HybridLogicalClock::new(NodeId::new([3u8; 32]));
         near.physical_time_ms += 5_000;
-        let local_phys_before = local.physical_time_ms;
         let res = local.recv_event_bounded(&near, 60_000).unwrap();
         assert!(
-            res.physical_time_ms < near.physical_time_ms,
-            "fast remote clock must not drag local physical time forward"
+            res > near,
+            "accepted remote clock must advance local HLC strictly past remote to preserve causality"
         );
-        assert!(res.physical_time_ms <= local_phys_before.max(current_time_ms()));
+        let follow = local.send_event();
+        assert!(follow > res && follow > near);
+    }
+
+    #[test]
+    fn hlc_logical_counter_rolls_over_without_saturating() {
+        let node = NodeId::new([1u8; 32]);
+        let future_ms = current_time_ms() + 10_000;
+        let mut local = HybridLogicalClock {
+            physical_time_ms: future_ms,
+            logical_counter: u32::MAX,
+            node_id: node,
+        };
+        let next = local.send_event();
+        assert!(next.physical_time_ms > future_ms);
+        assert_eq!(next.logical_counter, 0);
+
+        let remote = HybridLogicalClock {
+            physical_time_ms: next.physical_time_ms + 5_000,
+            logical_counter: u32::MAX,
+            node_id: NodeId::new([2u8; 32]),
+        };
+        let after_recv = local.recv_event(&remote);
+        assert!(after_recv > remote);
+        assert_eq!(after_recv.physical_time_ms, remote.physical_time_ms + 1);
+        assert_eq!(after_recv.logical_counter, 0);
     }
 
     #[test]

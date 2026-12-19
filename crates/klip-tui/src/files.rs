@@ -46,19 +46,20 @@ pub fn read_log_chunk(path: &Path, offset: Option<u64>) -> Result<LogChunk, Stri
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     let (start, reset) = match offset {
         None => (len.saturating_sub(LOG_INITIAL_BYTES), false),
-        Some(o) if o > len => (0, true),
+        Some(o) if o > len => (len.saturating_sub(LOG_INITIAL_BYTES), true),
+        Some(o) if len - o > LOG_INITIAL_BYTES => (len.saturating_sub(LOG_INITIAL_BYTES), true),
         Some(o) => (o, false),
     };
     file.seek(SeekFrom::Start(start))
         .map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
-    file.take(len - start)
+    file.take(len.saturating_sub(start).min(LOG_INITIAL_BYTES))
         .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
 
-    // First read in the middle of a line: drop the partial first line.
+    // Drop the partial first line whenever we jumped into the middle of the file.
     let mut skip = 0;
-    if offset.is_none() && start > 0 {
+    if (offset.is_none() || reset) && start > 0 {
         skip = buf
             .iter()
             .position(|b| *b == b'\n')
@@ -96,9 +97,17 @@ pub enum ServiceState {
 /// Where `klip install-service` writes its unit file on this OS.
 pub fn service_unit_path(home: &Path) -> Option<PathBuf> {
     if cfg!(target_os = "linux") {
-        Some(home.join(".config/systemd/user/klip.service"))
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        Some(base.join("systemd/user/klip.service"))
     } else if cfg!(target_os = "macos") {
         Some(home.join("Library/LaunchAgents/com.klip.daemon.plist"))
+    } else if cfg!(target_os = "windows") {
+        std::env::var_os("APPDATA")
+            .map(|d| PathBuf::from(d).join("Klip").join("register-service.ps1"))
+            .or_else(|| Some(home.join("AppData/Roaming/Klip/register-service.ps1")))
     } else {
         None
     }

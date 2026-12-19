@@ -97,10 +97,17 @@ class PrivacyActivity : Activity() {
             showLimit()
             applyAfterRestart()
         }, top = 4)
-        files.add(
-            tv("Kept inside Klip right now: ${FileText.size(FileReceiver.keptBytes(this))} (files that could not be moved to Downloads, and half-received files). " +
-                "A file you receive exists twice for a moment, so Klip needs room for twice its size.", 13.5f, pal.dim), top = 12
-        )
+        val keptView = tv("Kept inside Klip right now: calculating…", 13.5f, pal.dim)
+        files.add(keptView, top = 12)
+        Thread {
+            val kept = FileText.size(FileReceiver.keptBytes(applicationContext))
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    keptView.text = "Kept inside Klip right now: $kept (files that could not be moved to Downloads, and half-received files). " +
+                        "A file you receive exists twice for a moment, so Klip needs room for twice its size."
+                }
+            }
+        }.start()
         b.add(files, bottom = 22)
 
         // Restart after Android's "Stop" button.
@@ -145,7 +152,10 @@ class PrivacyActivity : Activity() {
             "Camera" to "Scan the pairing QR code. Nothing is recorded or saved.",
             "Run at startup" to "Start Klip again after the phone restarts.",
             "Ignore battery optimisation" to "Only asks; you decide in Setup.",
-            "Nothing else by default" to "No log access, no “display over other apps”, no accessibility service. The optional clipboard helper (Setup → Automatic copy) is a separate process you start yourself."
+            "Wake lock" to "Held briefly only while transferring files so the phone does not cut the transfer mid-way.",
+            "Exact alarm (optional)" to "Used by the heartbeat watchdog to restart Klip if Android stops it in the background (when enabled above).",
+            "Notification listener (optional)" to "Opt-in keep-alive anchor for aggressive OEMs (such as Vivo FuntouchOS). Klip never reads, stores, or transmits any notifications from other apps.",
+            "Optional clipboard helper" to "No log access, no “display over other apps”, no accessibility service. The optional clipboard helper (Setup → Automatic copy) is a separate process you start yourself."
         )
         rows.forEachIndexed { i, (name, why) ->
             if (i > 0) perms.addView(divider(this, pal))
@@ -157,8 +167,14 @@ class PrivacyActivity : Activity() {
         b.add(perms, bottom = 22)
 
         b.add(sectionLabel(this, pal, "This device"), bottom = 8)
-        val fp = KlipRuntime.engine?.let { runCatching { it.deviceFingerprint() }.getOrNull() } ?: "starting…"
-        b.add(tv(fp, 18f, pal.text, 1, mono = true))
+        val fpView = tv("loading…", 18f, pal.text, 1, mono = true)
+        b.add(fpView)
+        Thread {
+            val fp = KlipRuntime.engine?.let { runCatching { it.deviceFingerprint() }.getOrNull() } ?: "starting…"
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) fpView.text = fp
+            }
+        }.start()
         b.add(tv("Other devices show this when you link, so you can check you are linking the right one.", 13f, pal.dim), top = 6, bottom = 8)
     }
 

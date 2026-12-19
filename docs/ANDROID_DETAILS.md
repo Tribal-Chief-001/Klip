@@ -4,7 +4,7 @@
 
 ### Phone → computer (Android limits)
 
-**Why isn't it automatic?** Android 10+ only lets the app *in front* read the clipboard, and — verified on Android 14 — it does not even tell Klip that something was copied while another app is in front. So Klip cannot notice a copy by itself. (Computer → phone is instant because *writing* the clipboard is allowed.) Ways around it, easiest first, none needs special permissions:
+- **Why isn't it automatic?** Android 10+ only lets the app *in front* read the clipboard, and — verified on Android 14 — it does not even tell Klip that something was copied while another app is in front. So Klip cannot notice a copy by itself. (Computer → phone is instant because *writing* the clipboard is allowed.) Ways around it, easiest first, none needs special permissions:
 
 1. **Share → Klip** — in any app (browser, chat…) use the normal Share button and pick **Klip**. Best for links.
 2. **Select text → ⋮ → “Send to Klip”** in the text-selection menu.
@@ -24,4 +24,4 @@ Writing *to* the phone's clipboard from the background works without any special
 
 ### Banking / UPI apps
 
-Out of the box Klip uses **no Accessibility service** (the earlier prototype did, which is what made UPI apps complain), **no “display over other apps”** and **no log access**. The optional clipboard helper is a separate process you start yourself. I could not test real UPI apps (no Play Store on my test device), so this is unverified. If a payment app complains: stop the helper (Setup → Automatic copy → Stop) and tell me which app and message it shows; I will build a lean variant.
+Out of the box Klip uses **no Accessibility service** (the earlier prototype did, which is what made UPI apps complain), **no “display over other apps”** and **no log access**. It declares an **optional** `NotificationListenerService` solely as a keep-alive anchor against aggressive OEM task killers (such as Vivo FuntouchOS 15's Wisdom Engine / `com.vivo.abe`); `onNotificationPosted`/`onNotificationRemoved` are explicit no-ops and Klip never reads, stores, or transmits any notification from other apps. It also uses `SCHEDULE_EXACT_ALARM` (when the watchdog toggle is enabled) and a brief `WAKE_LOCK` only during active file transfers. The optional clipboard helper is a separate process you start yourself. I could not test real UPI apps (no Play Store on my test device), so this is unverified. If a payment app complains: disable the keep-alive anchor, stop the helper (Setup → Automatic copy → Stop), and report which app and message it shows.

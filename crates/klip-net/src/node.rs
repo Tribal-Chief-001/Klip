@@ -23,6 +23,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// so a 30 MB clip over a slow link is not killed after 10 s.
 const WRITE_TIMEOUT_BASE: Duration = Duration::from_secs(10);
 const MIN_THROUGHPUT_BYTES_PER_SEC: u64 = 64 * 1024;
+/// Only retry a clip send after a write timeout when it is small enough not to stall for minutes.
+const RETRY_AFTER_TIMEOUT_MAX_BYTES: usize = 256 * 1024;
+/// Cap concurrent incoming QUIC handshakes (pre-auth slowloris defense).
+const MAX_CONCURRENT_INCOMING_HANDSHAKES: usize = 32;
 /// Only a handful of unauthenticated pairing handshakes may run at the same time.
 const MAX_CONCURRENT_PAIR_HANDLERS: usize = 4;
 /// File connections that may be waiting for the application at once (the application limits transfers).
@@ -32,8 +36,8 @@ const FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the receiving side waits for the sender to close after the verdict.
 const FILE_CLOSE_WAIT: Duration = Duration::from_secs(5);
 const PAIR_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
-/// Received clips wait here for the application; kept small because each can be tens of MB.
-const EVENT_QUEUE: usize = 8;
+/// Received clips wait here for the application.
+const EVENT_QUEUE: usize = 64;
 /// Streams a peer may have open at once (each can hold a whole clip in memory).
 const MAX_BIDI_STREAMS: u32 = 4;
 const MAINTAIN_TICK: Duration = Duration::from_secs(5);
@@ -214,9 +218,15 @@ impl FileStreams {
     }
 }
 
+fn lock_ok<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct PairingWindow {
+    window_id: u64,
     secret: [u8; 16],
     expires: Instant,
+    in_flight: bool,
 }
 
 struct Inner {
@@ -225,13 +235,14 @@ struct Inner {
     conns: Mutex<HashMap<EndpointId, Connection>>,
     problems: Mutex<HashMap<EndpointId, String>>,
     /// When each peer was last seen connected (refreshed whenever `peer_statuses` runs, which the
-    /// 5 s maintainer tick does). Connection state is used, not `PeerDisconnected` events:
-    /// `drop_connection` removes a connection without raising one.
+    /// 5 s maintainer tick does).
     last_seen: Mutex<HashMap<EndpointId, Instant>>,
     /// Connections with a running reader task (diagnostics and leak tests).
     readers: std::sync::atomic::AtomicUsize,
+    next_window_id: std::sync::atomic::AtomicU64,
     pairing: Mutex<Option<PairingWindow>>,
     events: mpsc::Sender<NetEvent>,
+    incoming_handshakes: Arc<Semaphore>,
     pair_handlers: Semaphore,
     file_handlers: Arc<Semaphore>,
 }
@@ -304,8 +315,10 @@ impl KlipNode {
             problems: Mutex::new(HashMap::new()),
             last_seen: Mutex::new(HashMap::new()),
             readers: std::sync::atomic::AtomicUsize::new(0),
+            next_window_id: std::sync::atomic::AtomicU64::new(1),
             pairing: Mutex::new(None),
             events: tx,
+            incoming_handshakes: Arc::new(Semaphore::new(MAX_CONCURRENT_INCOMING_HANDSHAKES)),
             pair_handlers: Semaphore::new(MAX_CONCURRENT_PAIR_HANDLERS),
             file_handlers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_HANDLERS)),
         });
@@ -330,11 +343,12 @@ impl KlipNode {
     }
 
     pub fn peer_statuses(&self) -> Vec<PeerStatus> {
-        let conns = self.inner.conns.lock().unwrap();
-        let problems = self.inner.problems.lock().unwrap();
-        let mut seen = self.inner.last_seen.lock().unwrap();
+        let peers = self.peers();
+        let conns = lock_ok(&self.inner.conns);
+        let problems = lock_ok(&self.inner.problems);
+        let mut seen = lock_ok(&self.inner.last_seen);
         let now = Instant::now();
-        self.peers()
+        peers
             .into_iter()
             .map(|p| {
                 let connected = conns
@@ -402,11 +416,11 @@ impl KlipNode {
     // ---------------------------------------------------------------- pairing (host side)
 
     /// Open a pairing window and return the ticket to show as text/QR.
-    /// Single use: the secret is consumed by the first request that presents it.
+    /// The secret stays valid across declines or timeouts until accepted, cancelled, or expired.
     ///
     /// `include_direct_addrs = false` keeps the ticket (and its QR code) small by carrying only the
     /// relay hint; peers then find each other through the relay/discovery. Direct addresses are
-    /// always included when relays are disabled, because there is no other way to reach the host.
+    /// always included when relays are disabled or no relay address is known yet.
     pub async fn open_pairing(&self, ttl: Duration, include_direct_addrs: bool) -> PairingTicket {
         if self.inner.cfg.relay == RelayChoice::N0Default {
             // Give the endpoint a moment to learn its home relay so the ticket can carry it.
@@ -414,19 +428,44 @@ impl KlipNode {
         }
         let mut secret = [0u8; 16];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut secret);
-        *self.inner.pairing.lock().unwrap() = Some(PairingWindow {
+        let window_id = self
+            .inner
+            .next_window_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *lock_ok(&self.inner.pairing) = Some(PairingWindow {
+            window_id,
             secret,
             expires: Instant::now() + ttl,
+            in_flight: false,
         });
         let mut addr = self.endpoint.addr();
-        if !include_direct_addrs && self.inner.cfg.relay != RelayChoice::Disabled {
+        if !include_direct_addrs
+            && self.inner.cfg.relay != RelayChoice::Disabled
+            && addr.addrs.iter().any(|a| a.is_relay())
+        {
             addr.addrs.retain(|a| a.is_relay());
         }
         PairingTicket::new(addr, secret, now_unix() + ttl.as_secs())
     }
 
     pub fn close_pairing(&self) {
-        *self.inner.pairing.lock().unwrap() = None;
+        *lock_ok(&self.inner.pairing) = None;
+    }
+
+    fn close_pairing_if(&self, window_id: u64) {
+        let mut guard = lock_ok(&self.inner.pairing);
+        if guard.as_ref().is_some_and(|w| w.window_id == window_id) {
+            *guard = None;
+        }
+    }
+
+    fn clear_pairing_in_flight(&self, window_id: u64) {
+        let mut guard = lock_ok(&self.inner.pairing);
+        if let Some(w) = guard.as_mut() {
+            if w.window_id == window_id {
+                w.in_flight = false;
+            }
+        }
     }
 
     pub fn pairing_open(&self) -> bool {
@@ -541,25 +580,40 @@ impl KlipNode {
     }
 
     async fn send_to(&self, id: EndpointId, bytes: &[u8]) -> Result<(), NetError> {
-        // A failed connection is never reused: drop it so the next attempt dials fresh. Retry once
-        // on a fresh connection when the cached connection fails (stream error, write timeout, or
-        // interface handoff), including for larger payloads, instead of dropping immediately.
-        // A peer that answered "no" has given its final answer; connect failures are not retried at once.
-        // A duplicate delivery is harmless: the receiver answers "superseded" for a clip it has.
+        // A failed connection is never reused: `try_send` drops only the failing connection id
+        // (matching `stable_id`) so a newer healthy replacement is never torn down.
+        // Retry once on a fresh connection for stream errors or small-payload timeouts.
+        let started = Instant::now();
         match self.try_send(id, bytes, false).await {
             Ok(()) => Ok(()),
             Err(NetError::PeerRefused(why)) => Err(NetError::PeerRefused(why)),
             Err(e @ (NetError::UnknownPeer | NetError::Connect(_))) => Err(e),
-            Err(_) => {
-                self.drop_connection(&id);
+            Err(e) => {
+                let timed_out_large = e.to_string().contains("timed out")
+                    && bytes.len() > RETRY_AFTER_TIMEOUT_MAX_BYTES
+                    && started.elapsed() >= WRITE_TIMEOUT_BASE;
+                if timed_out_large {
+                    return Err(e);
+                }
                 self.try_send(id, bytes, true).await
             }
         }
     }
 
-    /// Forget and close the cached connection to a peer (it just failed us).
-    fn drop_connection(&self, id: &EndpointId) {
-        if let Some(conn) = self.inner.conns.lock().unwrap().remove(id) {
+    /// Forget and close the cached connection to a peer only if it still matches `expected_stable_id`.
+    fn drop_connection(&self, id: &EndpointId, expected_stable_id: usize) {
+        let removed = {
+            let mut conns = lock_ok(&self.inner.conns);
+            if conns
+                .get(id)
+                .is_some_and(|c| c.stable_id() == expected_stable_id)
+            {
+                conns.remove(id)
+            } else {
+                None
+            }
+        };
+        if let Some(conn) = removed {
             conn.close(CODE_DONE.into(), b"abandoned");
             let _ = self.inner.events.try_send(NetEvent::PeerDisconnected(*id));
         }
@@ -572,6 +626,7 @@ impl KlipNode {
         force_new: bool,
     ) -> Result<(), NetError> {
         let conn = self.connection_to(id, force_new).await?;
+        let stable_id = conn.stable_id();
         let limit = WRITE_TIMEOUT_BASE
             + Duration::from_secs(bytes.len() as u64 / MIN_THROUGHPUT_BYTES_PER_SEC);
         let res = timeout(limit, async {
@@ -609,12 +664,12 @@ impl KlipNode {
         match res {
             Ok(inner_res) => {
                 if let Err(NetError::Stream(_)) = &inner_res {
-                    self.drop_connection(&id);
+                    self.drop_connection(&id, stable_id);
                 }
                 inner_res
             }
             Err(_) => {
-                self.drop_connection(&id);
+                self.drop_connection(&id, stable_id);
                 Err(NetError::Stream("send timed out".into()))
             }
         }
@@ -647,8 +702,14 @@ impl KlipNode {
         let node = self.clone();
         tokio::spawn(async move {
             while let Some(incoming) = node.endpoint.accept().await {
+                let Ok(permit) = Arc::clone(&node.inner.incoming_handshakes).try_acquire_owned()
+                else {
+                    drop(incoming);
+                    continue;
+                };
                 let node = node.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     node.handle_incoming(incoming).await;
                 });
             }
@@ -662,6 +723,7 @@ impl KlipNode {
         tokio::spawn(async move {
             let mut retry: HashMap<EndpointId, (Instant, Duration)> = HashMap::new();
             let mut tick = tokio::time::interval(MAINTAIN_TICK);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     _ = node.endpoint.closed() => return,
@@ -692,7 +754,7 @@ impl KlipNode {
                     for id in candidates {
                         let node = node.clone();
                         dial_set.spawn(async move {
-                            let res = node.connection_to(id, true).await;
+                            let res = node.connection_to(id, false).await;
                             (id, res.is_ok())
                         });
                     }
@@ -722,7 +784,7 @@ impl KlipNode {
         let Ok(accepting) = incoming.accept() else {
             return;
         };
-        let Ok(conn) = accepting.await else {
+        let Ok(Ok(conn)) = timeout(CONNECT_TIMEOUT, accepting).await else {
             return;
         };
         let remote = conn.remote_id();
@@ -755,6 +817,10 @@ impl KlipNode {
             conn.close(CODE_DONE.into(), b"no stream");
             return;
         };
+        if !self.is_paired(&remote) {
+            conn.close(CODE_UNPAIRED.into(), b"not paired");
+            return;
+        }
         let event = NetEvent::File {
             from: remote,
             tx,
@@ -799,24 +865,27 @@ impl KlipNode {
         let conn = match dialled {
             Err(_) => return Err(NetError::Connect("timed out".into())),
             Ok(Err(e)) => {
-                let clip_connection_up = self
-                    .inner
-                    .conns
-                    .lock()
-                    .unwrap()
+                let lower = e.to_ascii_lowercase();
+                let is_alpn_reject = lower.contains("no application protocol")
+                    || lower.contains("no_application_protocol")
+                    || lower.contains("application protocol")
+                    || lower.contains("doesn't support any known protocol")
+                    || lower.contains("error 120")
+                    || lower.contains("alpn");
+                let clip_connection_up = lock_ok(&self.inner.conns)
                     .get(&id)
                     .is_some_and(|c| c.close_reason().is_none());
-                return Err(if clip_connection_up {
+                return Err(if is_alpn_reject && clip_connection_up {
                     NetError::FileUnsupported
                 } else {
-                    NetError::Connect(e.to_string())
+                    NetError::Connect(e)
                 });
             }
             Ok(Ok(conn)) => conn,
         };
-        let (tx, rx) = conn
-            .open_bi()
+        let (tx, rx) = timeout(CONNECT_TIMEOUT, conn.open_bi())
             .await
+            .map_err(|_| NetError::Stream("opening file stream timed out".into()))?
             .map_err(|e| NetError::Stream(e.to_string()))?;
         Ok(FileStreams { tx, rx, conn })
     }
@@ -833,7 +902,14 @@ impl KlipNode {
         let i_am_preferred_dialer = self.endpoint.id().as_bytes() < remote.as_bytes();
         let dialed_by_me = conn.side() == Side::Client;
 
-        let mut conns = self.inner.conns.lock().unwrap();
+        let peers = lock_ok(&self.inner.peers);
+        if !peers.contains_key(&remote) {
+            drop(peers);
+            conn.close(CODE_UNPAIRED.into(), b"not paired");
+            return conn;
+        }
+        let mut conns = lock_ok(&self.inner.conns);
+        drop(peers);
         let live_previous = conns.get(&remote).filter(|c| c.close_reason().is_none());
         if let Some(old) = live_previous {
             let old_dialed_by_me = old.side() == Side::Client;
@@ -851,9 +927,18 @@ impl KlipNode {
         conns.insert(remote, conn.clone());
         drop(conns);
         // A fresh attempt may succeed where the last one was refused; a refusal sets it again.
-        self.inner.problems.lock().unwrap().remove(&remote);
+        lock_ok(&self.inner.problems).remove(&remote);
         if !was_connected {
-            let _ = self.inner.events.try_send(NetEvent::PeerConnected(remote));
+            let events = self.inner.events.clone();
+            if events.try_send(NetEvent::PeerConnected(remote)).is_err() {
+                tokio::spawn(async move {
+                    let _ = timeout(
+                        Duration::from_secs(5),
+                        events.send(NetEvent::PeerConnected(remote)),
+                    )
+                    .await;
+                });
+            }
         }
         let node = self.clone();
         let reader = conn.clone();
@@ -904,74 +989,69 @@ impl KlipNode {
                 conn.close(CODE_UNPAIRED.into(), b"unpaired");
                 return;
             }
-            let outcome = match rx.read_to_end(limit).await {
-                // Oversized or broken stream: reject this clip, keep the connection.
-                Err(_) => ClipOutcome::Rejected,
-                Ok(bytes) => match postcard::from_bytes::<ClipPayload>(&bytes) {
-                    Err(_) => ClipOutcome::Rejected,
-                    Ok(payload) => {
-                        // A peer may only speak for itself: forged origins are dropped.
-                        let origin_ok = payload.origin_node.as_bytes() == remote.as_bytes();
-                        let size_ok = payload.content.len() <= self.inner.cfg.max_clip_bytes;
-                        if origin_ok && size_ok {
-                            let (ack_tx, ack_rx) = oneshot::channel();
-                            let sent = self
-                                .inner
-                                .events
-                                .send(NetEvent::Clip {
-                                    from: remote,
-                                    payload,
-                                    ack: ack_tx,
-                                })
-                                .await
-                                .is_ok();
-                            if sent {
-                                timeout(APPLY_TIMEOUT, ack_rx)
+            let node = self.clone();
+            let conn_clone = conn.clone();
+            tokio::spawn(async move {
+                let read_timeout = WRITE_TIMEOUT_BASE
+                    + Duration::from_secs(limit as u64 / MIN_THROUGHPUT_BYTES_PER_SEC);
+                let outcome = match timeout(read_timeout, rx.read_to_end(limit)).await {
+                    // Timeout, oversized, or broken stream: reject this clip, keep the connection.
+                    Err(_) | Ok(Err(_)) => ClipOutcome::Rejected,
+                    Ok(Ok(bytes)) => match postcard::from_bytes::<ClipPayload>(&bytes) {
+                        Err(_) => ClipOutcome::Rejected,
+                        Ok(payload) => {
+                            // A peer may only speak for itself: forged origins are dropped.
+                            let origin_ok = payload.origin_node.as_bytes() == remote.as_bytes();
+                            let size_ok = payload.content.len() <= node.inner.cfg.max_clip_bytes;
+                            if origin_ok && size_ok {
+                                let (ack_tx, ack_rx) = oneshot::channel();
+                                let sent = node
+                                    .inner
+                                    .events
+                                    .send(NetEvent::Clip {
+                                        from: remote,
+                                        payload,
+                                        ack: ack_tx,
+                                    })
                                     .await
-                                    .ok()
-                                    .and_then(|r| r.ok())
-                                    .unwrap_or(ClipOutcome::Rejected)
+                                    .is_ok();
+                                if sent {
+                                    timeout(APPLY_TIMEOUT, ack_rx)
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok())
+                                        .unwrap_or(ClipOutcome::Rejected)
+                                } else {
+                                    ClipOutcome::Rejected
+                                }
                             } else {
                                 ClipOutcome::Rejected
                             }
-                        } else {
-                            ClipOutcome::Rejected
                         }
-                    }
-                },
-            };
-            let ack = match outcome {
-                ClipOutcome::Applied => ACK_APPLIED,
-                ClipOutcome::Superseded => ACK_SUPERSEDED,
-                ClipOutcome::Paused => ACK_PAUSED,
-                ClipOutcome::ClipboardUnavailable => ACK_NO_CLIPBOARD,
-                ClipOutcome::Rejected => ACK_REJECTED,
-            };
-            let _ = tx.write_all(&[ack]).await;
-            let _ = tx.finish();
+                    },
+                };
+                if !node.is_paired(&remote) {
+                    conn_clone.close(CODE_UNPAIRED.into(), b"unpaired");
+                    return;
+                }
+                let ack = match outcome {
+                    ClipOutcome::Applied => ACK_APPLIED,
+                    ClipOutcome::Superseded => ACK_SUPERSEDED,
+                    ClipOutcome::Paused => ACK_PAUSED,
+                    ClipOutcome::ClipboardUnavailable => ACK_NO_CLIPBOARD,
+                    ClipOutcome::Rejected => ACK_REJECTED,
+                };
+                let _ = timeout(Duration::from_secs(5), tx.write_all(&[ack])).await;
+                let _ = tx.finish();
+            });
         }
     }
 
     // ------------------------------------------------------------------- pairing (host loop)
 
     async fn handle_pair(&self, conn: Connection, remote: EndpointId) {
-        if !self.pairing_open() {
-            let reply = PairReply::Rejected {
-                reason: "no pairing in progress on the host".into(),
-            };
-            if let Ok(Ok((mut tx, _rx))) = timeout(PAIR_STREAM_TIMEOUT, conn.accept_bi()).await {
-                if let Ok(bytes) = postcard::to_stdvec(&reply) {
-                    let _ = tx.write_all(&bytes).await;
-                    let _ = tx.finish();
-                    let _ = timeout(Duration::from_secs(1), tx.stopped()).await;
-                }
-            }
-            conn.close(CODE_DONE.into(), b"pairing not open");
-            return;
-        }
-        // Pairing connections come from *unauthenticated* devices: cap how many run at once, bound
-        // the request size, and never wait forever. A stranger with no open window still gets a
-        // clear "no pairing in progress" answer, which costs us one tiny read.
+        // Always acquire a pairing handler permit FIRST so an unauthenticated flood cannot
+        // bypass the semaphore (even when pairing is closed).
         let Ok(_permit) = self.inner.pair_handlers.try_acquire() else {
             conn.close(CODE_UNPAIRED.into(), b"busy");
             return;
@@ -990,9 +1070,9 @@ impl KlipNode {
             return;
         };
 
-        let reply = match self.verify_pairing_secret(&req.secret) {
+        let reply = match self.claim_pairing_secret(&req.secret) {
             Err(reason) => PairReply::Rejected { reason },
-            Ok(()) => {
+            Ok(window_id) => {
                 let name = sanitize_name(&req.device_name);
                 let (respond, decision) = oneshot::channel();
                 let asked = self
@@ -1008,14 +1088,15 @@ impl KlipNode {
                 let accepted =
                     asked && matches!(timeout(PAIR_DECISION_TIMEOUT, decision).await, Ok(Ok(true)));
                 if accepted {
-                    self.close_pairing();
+                    self.close_pairing_if(window_id);
                     let rec = PeerRecord { id: remote, name };
-                    self.inner.peers.lock().unwrap().insert(remote, rec.clone());
+                    lock_ok(&self.inner.peers).insert(remote, rec.clone());
                     let _ = self.inner.events.send(NetEvent::Paired(rec)).await;
                     PairReply::Accepted {
                         device_name: sanitize_name(&self.inner.cfg.device_name),
                     }
                 } else {
+                    self.clear_pairing_in_flight(window_id);
                     PairReply::Rejected {
                         reason: "the host declined the request".into(),
                     }
@@ -1031,9 +1112,10 @@ impl KlipNode {
         conn.close(CODE_DONE.into(), b"done");
     }
 
-    /// Validate the one-time secret. The pairing session is retained until affirmative acceptance.
-    fn verify_pairing_secret(&self, presented: &[u8; 16]) -> Result<(), String> {
-        let mut guard = self.inner.pairing.lock().unwrap();
+    /// Validate and claim the pairing window for one approval prompt at a time.
+    /// The window stays valid on decline/timeout until accepted, cancelled, or expired.
+    fn claim_pairing_secret(&self, presented: &[u8; 16]) -> Result<u64, String> {
+        let mut guard = lock_ok(&self.inner.pairing);
         let Some(window) = guard.as_mut() else {
             return Err("no pairing in progress on the host".into());
         };
@@ -1043,10 +1125,13 @@ impl KlipNode {
         }
         // A wrong secret does not close the window: the secret is 128 bits (not guessable), and a
         // lockout would let any stranger who knows the device id cancel a pairing in progress.
-        if window.secret.ct_eq(presented).into() {
-            Ok(())
-        } else {
-            Err("invalid pairing code".into())
+        if !bool::from(window.secret.ct_eq(presented)) {
+            return Err("invalid pairing code".into());
         }
+        if window.in_flight {
+            return Err("another pairing request is already awaiting approval".into());
+        }
+        window.in_flight = true;
+        Ok(window.window_id)
     }
 }

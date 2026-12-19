@@ -361,6 +361,10 @@ pub async fn run(api: Arc<dyn DaemonApi>, env: TuiEnv) -> io::Result<()> {
             break;
         }
     }
+    // Quitting while a pairing window is open: cancel it so it doesn't linger in the daemon.
+    if rt.app.pair.ours {
+        let _ = tokio::time::timeout(Duration::from_secs(2), rt.api.pair_cancel()).await;
+    }
     // Quitting from the Pair screen: give the window its old size back.
     if let Some((c, r)) = rt.app.pair.orig_size.take() {
         guard.request_size(c, r);

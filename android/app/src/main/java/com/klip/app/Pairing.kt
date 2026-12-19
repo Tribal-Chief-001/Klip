@@ -47,6 +47,11 @@ class Pairing(
 ) {
     private var sheet: Sheet? = null
 
+    fun dismiss() {
+        runCatching { sheet?.dismiss() }
+        sheet = null
+    }
+
     private fun open(): Sheet {
         sheet?.dismiss()
         return Sheet(activity, pal).also { sheet = it }
@@ -101,18 +106,34 @@ class Pairing(
             background = rounded(pal.surface2, activity.dpf(14f), pal.line, 1)
             val clip = (activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
                 .primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
-            val start = prefill ?: clip?.takeIf { isValidPairingTicket(it.trim()) }
-            if (start != null) setText(start.trim())
+            if (prefill != null) {
+                setText(prefill.trim())
+            } else if (!clip.isNullOrBlank()) {
+                val candidate = clip.trim()
+                if (candidate.startsWith("klip1")) {
+                    scope.launch {
+                        val valid = withContext(Dispatchers.IO) {
+                            runCatching { isValidPairingTicket(candidate) }.getOrDefault(false)
+                        }
+                        if (valid && text.isNullOrBlank()) setText(candidate)
+                    }
+                }
+            }
         }
         s.body.add(input, bottom = 6)
         val note = activity.tv("", 13f, pal.bad)
         s.body.add(note, bottom = 10)
         s.body.add(primaryButton(activity, pal, "Link device") {
             val t = input.text.toString().trim()
-            if (!isValidPairingTicket(t)) {
-                note.text = "That doesn't look like a Klip ticket. It starts with klip1 and is one long line."
-            } else {
-                s.dismiss(); join(t)
+            scope.launch {
+                val valid = withContext(Dispatchers.IO) {
+                    runCatching { isValidPairingTicket(t) }.getOrDefault(false)
+                }
+                if (!valid) {
+                    note.text = "That doesn't look like a Klip ticket. It starts with klip1 and is one long line."
+                } else {
+                    s.dismiss(); join(t)
+                }
             }
         })
         s.show()
@@ -125,17 +146,22 @@ class Pairing(
             showMessage("Klip is still starting", "Give it a few seconds and try again.")
             return
         }
-        if (!isValidPairingTicket(ticket.trim())) {
-            showMessage("Not a Klip code", "That code isn't a Klip ticket. Show a new one on the other device.")
-            return
-        }
+        val clean = ticket.trim()
         val s = open()
         s.cancelable(false)
         s.title("Linking…", "Approve this phone on the other device when it asks.")
         s.body.add(ProgressBar(activity).apply { isIndeterminate = true }, top = 4, bottom = 8)
         s.show()
         scope.launch {
-            val outcome = withContext(Dispatchers.IO) { runCatching { engine.pairJoin(ticket.trim()) } }
+            val valid = withContext(Dispatchers.IO) {
+                runCatching { isValidPairingTicket(clean) }.getOrDefault(false)
+            }
+            if (!valid) {
+                s.dismiss()
+                showMessage("Not a Klip code", "That code isn't a Klip ticket. Show a new one on the other device.")
+                return@launch
+            }
+            val outcome = withContext(Dispatchers.IO) { runCatching { engine.pairJoin(clean) } }
             s.dismiss()
             outcome.onSuccess {
                 showMessage("Linked with ${it.name}", "Klip will now share your clipboard with it.\nFingerprint ${it.fingerprint}")

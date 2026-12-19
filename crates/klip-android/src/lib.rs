@@ -302,21 +302,23 @@ impl ClipboardDriver for BridgeDriver {
             ClipContentType::CustomMime(_) => return Err(PlatformError::UnsupportedFormat),
         };
         if let Some(mime) = image_mime {
-            self.echo
-                .record_injection(compute_fingerprint(data, &self.node));
+            let fp = compute_fingerprint(data, &self.node);
+            self.echo.record_injection(fp);
             return if self.bridge.write_image(data.to_vec(), mime.to_string()) {
                 Ok(())
             } else {
+                self.echo.rollback_injection(&fp);
                 Err(PlatformError::ClipboardBusy)
             };
         }
         let text = String::from_utf8_lossy(data).into_owned();
         // Remember what we are about to write so the clipboard listener does not echo it back.
-        self.echo
-            .record_injection(compute_fingerprint(text.as_bytes(), &self.node));
+        let fp = compute_fingerprint(text.as_bytes(), &self.node);
+        self.echo.record_injection(fp);
         if self.bridge.write_text(text, sensitive) {
             Ok(())
         } else {
+            self.echo.rollback_injection(&fp);
             Err(PlatformError::ClipboardBusy)
         }
     }
@@ -376,7 +378,7 @@ impl KlipEngine {
         };
 
         // The driver needs our device id, which the keystore (created on first run) decides.
-        let (_ks, identity) =
+        let (ks, identity) =
             klip_crypto::identity::KeyStore::load_or_create(paths.keystore(), &config.device_name)
                 .map_err(fail)?;
         let driver = Arc::new(BridgeDriver {
@@ -385,14 +387,17 @@ impl KlipEngine {
             node: identity.node_id,
         });
         let core = rt
-            .block_on(CoreEngine::start(
+            .block_on(CoreEngine::start_with_keystore(
                 config,
                 paths,
                 Arc::clone(&driver) as Arc<dyn ClipboardDriver>,
+                ks,
+                identity,
             ))
             .map_err(fail)?;
         let file_bridge = Arc::clone(&driver.bridge);
         let staging = std::path::Path::new(&data_dir).join("incoming");
+        let file_handle = rt.handle().clone();
         core.sync.set_file_received_hook(Arc::new(
             move |from: &str, path: &std::path::Path, size: u64| {
                 let (bridge, from, path, staging) = (
@@ -402,7 +407,7 @@ impl KlipEngine {
                     staging.clone(),
                 );
                 // A copy into Downloads can take seconds: never on the engine's two worker threads.
-                tokio::task::spawn_blocking(move || {
+                file_handle.spawn_blocking(move || {
                     let name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -686,6 +691,9 @@ mod android_context {
         static LOCK: Mutex<()> = Mutex::new(());
 
         if INITIALIZED.load(Ordering::Acquire) {
+            return;
+        }
+        if context.is_null() {
             return;
         }
 

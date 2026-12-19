@@ -109,12 +109,43 @@ pub fn thumbnail_png(bytes: &[u8], max_side: u32) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Encodes raw RGBA pixel data (e.g. from arboard::ImageData) into standard compressed PNG container bytes.
-pub fn rgba_to_png(width: u32, height: u32, rgba_bytes: &[u8]) -> Result<Vec<u8>, String> {
+const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
+fn decode_with_limits(bytes: &[u8], format: Option<ImgFormat>) -> Result<DynamicImage, String> {
+    let mut reader = match format {
+        Some(fmt) => image::ImageReader::with_format(Cursor::new(bytes), fmt),
+        None => image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("Failed to read image header: {e}"))?,
+    };
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    limits.max_image_width = Some(MAX_IMAGE_PIXELS as u32);
+    limits.max_image_height = Some(MAX_IMAGE_PIXELS as u32);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|e| format!("Failed to decode image: {e}"))
+}
+
+fn checked_rgba_len(width: u32, height: u32) -> Result<usize, String> {
     if width == 0 || height == 0 {
         return Err("Image dimensions cannot be zero".to_string());
     }
-    let expected_len = (width as usize) * (height as usize) * 4;
+    if too_many_pixels(width, height) {
+        return Err(format!(
+            "the image is {width} x {height} pixels; the limit is {MAX_IMAGE_PIXELS} pixels"
+        ));
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| format!("Image buffer size overflows for {width}x{height} RGBA"))
+}
+
+/// Encodes raw RGBA pixel data (e.g. from arboard::ImageData) into standard compressed PNG container bytes.
+pub fn rgba_to_png(width: u32, height: u32, rgba_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let expected_len = checked_rgba_len(width, height)?;
     if rgba_bytes.len() < expected_len {
         return Err(format!(
             "Buffer length {} insufficient for {}x{} RGBA (expected {})",
@@ -143,10 +174,9 @@ pub fn rgba_to_png(width: u32, height: u32, rgba_bytes: &[u8]) -> Result<Vec<u8>
 /// for setting into the host clipboard.
 pub fn png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     header_size(png_bytes)?;
-    let dynamic =
-        image::load_from_memory(png_bytes).map_err(|e| format!("Failed to decode image: {}", e))?;
+    let dynamic = decode_with_limits(png_bytes, None)?;
 
-    let rgba = dynamic.to_rgba8();
+    let rgba = dynamic.into_rgba8();
     let (width, height) = rgba.dimensions();
     Ok((width, height, rgba.into_raw()))
 }
@@ -154,8 +184,8 @@ pub fn png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 /// Transcodes uncompressed BMP/DIB screenshot into a compressed PNG container.
 /// Achieves typically 85-96% bandwidth reduction.
 pub fn transcode_uncompressed_bmp_to_png(bmp_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let dynamic = image::load_from_memory_with_format(bmp_bytes, ImgFormat::Bmp)
-        .map_err(|e| format!("Failed to load BMP buffer: {}", e))?;
+    header_size(bmp_bytes)?;
+    let dynamic = decode_with_limits(bmp_bytes, Some(ImgFormat::Bmp))?;
 
     let mut out = Vec::new();
     let mut cursor = Cursor::new(&mut out);
@@ -168,8 +198,8 @@ pub fn transcode_uncompressed_bmp_to_png(bmp_bytes: &[u8]) -> Result<Vec<u8>, St
 
 /// Converts PNG to BMP for host platforms requiring standard bitmap representation (e.g. CF_DIB on Windows).
 pub fn png_to_bmp(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let dynamic =
-        image::load_from_memory(png_bytes).map_err(|e| format!("Failed to decode PNG: {}", e))?;
+    header_size(png_bytes)?;
+    let dynamic = decode_with_limits(png_bytes, None)?;
 
     let mut out = Vec::new();
     let mut cursor = Cursor::new(&mut out);
@@ -182,10 +212,7 @@ pub fn png_to_bmp(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Encodes raw RGBA pixel data into compressed WebP container bytes.
 pub fn rgba_to_webp(width: u32, height: u32, rgba_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 {
-        return Err("Image dimensions cannot be zero".to_string());
-    }
-    let expected_len = (width as usize) * (height as usize) * 4;
+    let expected_len = checked_rgba_len(width, height)?;
     if rgba_bytes.len() < expected_len {
         return Err(format!(
             "Buffer length {} insufficient for {}x{} RGBA (expected {})",
@@ -212,8 +239,8 @@ pub fn rgba_to_webp(width: u32, height: u32, rgba_bytes: &[u8]) -> Result<Vec<u8
 
 /// Transcodes uncompressed BMP/DIB screenshot into a compressed WebP container.
 pub fn transcode_uncompressed_bmp_to_webp(bmp_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let dynamic = image::load_from_memory_with_format(bmp_bytes, ImgFormat::Bmp)
-        .map_err(|e| format!("Failed to load BMP buffer: {}", e))?;
+    header_size(bmp_bytes)?;
+    let dynamic = decode_with_limits(bmp_bytes, Some(ImgFormat::Bmp))?;
 
     let mut out = Vec::new();
     let mut cursor = Cursor::new(&mut out);
@@ -226,10 +253,11 @@ pub fn transcode_uncompressed_bmp_to_webp(bmp_bytes: &[u8]) -> Result<Vec<u8>, S
 
 /// Optimizes an image buffer before transmitting over the wire:
 /// - If uncompressed BMP, compresses to WebP (< 14ms) or PNG.
-/// - If already compressed PNG or WebP, retains as-is.
+/// - If already compressed PNG or WebP, validates header bounds before returning.
 pub fn transcode_image_for_sync(bytes: &[u8]) -> Result<(ImageFormat, Vec<u8>), String> {
     match detect_image_format(bytes) {
         ImageFormat::Bmp => {
+            header_size(bytes)?;
             if let Ok(webp_bytes) = transcode_uncompressed_bmp_to_webp(bytes) {
                 Ok((ImageFormat::WebP, webp_bytes))
             } else {
@@ -237,20 +265,23 @@ pub fn transcode_image_for_sync(bytes: &[u8]) -> Result<(ImageFormat, Vec<u8>), 
                 Ok((ImageFormat::Png, compressed))
             }
         }
-        ImageFormat::Png => Ok((ImageFormat::Png, bytes.to_vec())),
-        ImageFormat::WebP => Ok((ImageFormat::WebP, bytes.to_vec())),
+        ImageFormat::Png => {
+            validate_image(ImageFormat::Png, bytes)?;
+            Ok((ImageFormat::Png, bytes.to_vec()))
+        }
+        ImageFormat::WebP => {
+            validate_image(ImageFormat::WebP, bytes)?;
+            Ok((ImageFormat::WebP, bytes.to_vec()))
+        }
         ImageFormat::Unknown => {
-            // Attempt generic decode fallback
-            if let Ok(dynamic) = image::load_from_memory(bytes) {
-                let mut out = Vec::new();
-                let mut cursor = Cursor::new(&mut out);
-                dynamic
-                    .write_to(&mut cursor, ImgFormat::Png)
-                    .map_err(|e| format!("Fallback PNG encoding failed: {}", e))?;
-                Ok((ImageFormat::Png, out))
-            } else {
-                Err("Unrecognized image format".to_string())
-            }
+            header_size(bytes)?;
+            let dynamic = decode_with_limits(bytes, None)?;
+            let mut out = Vec::new();
+            let mut cursor = Cursor::new(&mut out);
+            dynamic
+                .write_to(&mut cursor, ImgFormat::Png)
+                .map_err(|e| format!("Fallback PNG encoding failed: {}", e))?;
+            Ok((ImageFormat::Png, out))
         }
     }
 }
@@ -258,6 +289,26 @@ pub fn transcode_image_for_sync(bytes: &[u8]) -> Result<(ImageFormat, Vec<u8>), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_rgba_overflow_and_bmp_bomb_rejected() {
+        assert!(rgba_to_png(u32::MAX, u32::MAX, &[]).is_err());
+        assert!(rgba_to_webp(u32::MAX, u32::MAX, &[]).is_err());
+        assert!(rgba_to_png(10_000, 10_000, &[]).is_err());
+
+        // Craft a minimal 54-byte BMP header claiming 20000 x 20000 (400 Mpx).
+        let mut bmp = vec![0u8; 54];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&20_000i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&20_000i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+        assert!(transcode_uncompressed_bmp_to_png(&bmp).is_err());
+        assert!(transcode_uncompressed_bmp_to_webp(&bmp).is_err());
+        assert!(transcode_image_for_sync(&bmp).is_err());
+    }
 
     #[test]
     fn test_image_format_detection() {

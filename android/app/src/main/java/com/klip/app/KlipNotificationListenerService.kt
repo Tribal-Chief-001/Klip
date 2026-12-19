@@ -77,7 +77,6 @@ class KlipNotificationListenerService : NotificationListenerService() {
 
     override fun onCreate() {
         super.onCreate()
-        isBound = true
         Log.i(TAG, "KlipNotificationListenerService created; ensuring KlipSyncService is running")
         KlipSyncService.start(this)
     }

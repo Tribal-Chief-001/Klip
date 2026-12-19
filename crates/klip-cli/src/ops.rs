@@ -26,11 +26,17 @@ pub async fn request_cap(client: &DaemonClient) -> usize {
 pub async fn unpair_all_compat(
     client: &DaemonClient,
 ) -> Result<(Vec<String>, Vec<(String, String)>), ClientError> {
-    if let Ok(IpcResponse::UnpairedAll { removed, failed }) = client
+    match client
         .request(&IpcRequest::UnpairAll, OLD_DAEMON_REQUEST_CAP)
         .await
     {
-        return Ok((removed, failed));
+        Ok(IpcResponse::UnpairedAll { removed, failed }) => return Ok((removed, failed)),
+        Ok(IpcResponse::Error(e)) if e.contains("Deserialization") || e.contains("variant") => {
+            // Older daemon does not know `UnpairAll`: fall back to one `Unpair` per peer below.
+        }
+        Ok(IpcResponse::Error(e)) => return Err(ClientError::Io(e)),
+        Ok(other) => return Err(ClientError::Io(format!("unexpected reply: {other:?}"))),
+        Err(e) => return Err(e),
     }
     let peers = match client
         .request(&IpcRequest::GetStatus, OLD_DAEMON_REQUEST_CAP)
@@ -118,14 +124,28 @@ pub fn spawn_daemon_process(paths: &KlipPaths) -> Result<Spawned, String> {
     Ok(Spawned { child, log_path })
 }
 
-/// The last `lines` lines of a file, or an empty string when it cannot be read.
+/// The last `lines` lines of a file (capped to the final 256 KiB), or an empty string when it cannot be read.
 pub fn log_tail(path: &Path, lines: usize) -> String {
-    std::fs::read_to_string(path)
-        .map(|t| {
-            let all: Vec<&str> = t.lines().collect();
-            all[all.len().saturating_sub(lines)..].join("\n")
-        })
-        .unwrap_or_default()
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_TAIL_BYTES: u64 = 256 * 1024;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(MAX_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut all: Vec<&str> = text.lines().collect();
+    if start > 0 && !all.is_empty() {
+        all.remove(0); // drop partial leading line after seek
+    }
+    all[all.len().saturating_sub(lines)..].join("\n")
 }
 
 /// Write the auto-start unit for this OS. Returns the text to show (without the leading tick), or
@@ -133,8 +153,12 @@ pub fn log_tail(path: &Path, lines: usize) -> String {
 pub fn install_service() -> Result<Option<String>, String> {
     #[cfg(target_os = "linux")]
     {
-        if let Some(home) = std::env::var_os("HOME") {
-            let dest = PathBuf::from(home).join(".config/systemd/user/klip.service");
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        if let Some(base) = base {
+            let dest = base.join("systemd/user/klip.service");
             klip_daemon::generate_systemd_unit_file(&dest).map_err(|e| e.to_string())?;
             return Ok(Some(format!(
                 "Installed systemd unit: {}\nNow run: systemctl --user enable --now klip.service",
@@ -148,7 +172,7 @@ pub fn install_service() -> Result<Option<String>, String> {
             let dest = PathBuf::from(home).join("Library/LaunchAgents/com.klip.daemon.plist");
             klip_daemon::generate_launchd_plist_file(&dest).map_err(|e| e.to_string())?;
             return Ok(Some(format!(
-                "Installed launchd agent: {}\nNow run: launchctl load {}",
+                "Installed launchd agent: {}\nNow run: launchctl load \"{}\"",
                 dest.display(),
                 dest.display()
             )));

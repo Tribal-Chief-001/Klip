@@ -147,6 +147,7 @@ public final class ClipHelper {
             try {
                 Socket s = new Socket(InetAddress.getByName("127.0.0.1"), port);
                 s.setTcpNoDelay(true);
+                s.setSoTimeout(5_000);
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 DataOutputStream o = new DataOutputStream(s.getOutputStream());
                 if (!handshake(in, o, token)) { // whatever listens on that port does not know the token
@@ -154,6 +155,7 @@ public final class ClipHelper {
                     Thread.sleep(10_000);
                     continue;
                 }
+                s.setSoTimeout(0);
                 synchronized (LOCK) {
                     sock = s;
                     out = o;
@@ -218,7 +220,6 @@ public final class ClipHelper {
                 Class<?>[] types = m.getParameterTypes();
                 // Filter out primitive deviceId overloads on Android 14/15:
                 // Non-deviceId overloads take (String pkg, String tag, int userId), (String pkg, int userId), or (String pkg).
-                // Selecting an overload with primitive deviceId causes IllegalArgumentException on invocation.
                 int intCount = 0;
                 boolean allSupported = true;
                 for (Class<?> t : types) {
@@ -232,6 +233,26 @@ public final class ClipHelper {
                     return m;
                 }
                 if (fallback == null) fallback = m;
+            } else if ("addPrimaryClipChangedListener".equals(name)) {
+                Class<?>[] types = m.getParameterTypes();
+                // Android 14/15 adds a 4-arg overload with deviceId; prefer the non-deviceId overload
+                // or keep it as a fallback with deviceId=0.
+                int intCount = 0;
+                boolean hasListener = false;
+                boolean allSupported = true;
+                for (Class<?> t : types) {
+                    if (t.getName().equals(LISTENER)) {
+                        hasListener = true;
+                    } else if (t == int.class) {
+                        intCount++;
+                    } else if (t != String.class) {
+                        allSupported = false;
+                    }
+                }
+                if (hasListener && allSupported && intCount <= 1 && types.length <= 4) {
+                    return m;
+                }
+                if (hasListener && fallback == null) fallback = m;
             } else {
                 return m;
             }

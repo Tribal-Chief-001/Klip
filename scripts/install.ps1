@@ -29,7 +29,14 @@ if (-not (Test-Path $InstallDir)) {
 
 $KlipExe = Join-Path $InstallDir "klip.exe"
 
-# 2. Locate or Download Binary
+# 2. Stop existing klip daemon/tray before overwriting klip.exe
+if (Test-Path $KlipExe) {
+    try { & $KlipExe stop *> $null } catch {}
+}
+Get-Process -Name "klip" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+
+# 3. Locate or Download Binary
 $BinaryFound = $false
 
 if ($SourcePath -ne "" -and (Test-Path $SourcePath)) {
@@ -67,17 +74,19 @@ if ($SourcePath -ne "" -and (Test-Path $SourcePath)) {
 
 if (-not $BinaryFound) {
     Write-Host "[INFO] Downloading latest Klip release binary from GitHub..." -ForegroundColor Cyan
-    $DownloadUrl = "https://github.com/Tribal-Chief-001/Klip/releases/download/v0.12.0-alpha/klip-windows-x86_64.exe"
+    $DownloadUrl = "https://github.com/Tribal-Chief-001/Klip/releases/download/v0.13.0-alpha/klip-windows-x86_64.exe"
 
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
         $ReleasesApi = "https://api.github.com/repos/Tribal-Chief-001/Klip/releases"
         $Releases = Invoke-RestMethod -Uri $ReleasesApi -UseBasicParsing -Headers @{ "User-Agent" = "Klip-Installer" } -ErrorAction SilentlyContinue
         if ($Releases -and $Releases.Count -gt 0) {
-            $LatestRelease = $Releases[0]
-            $Asset = $LatestRelease.assets | Where-Object { $_.name -like "*windows*.exe" } | Select-Object -First 1
-            if ($Asset -and $Asset.browser_download_url) {
-                $DownloadUrl = $Asset.browser_download_url
+            foreach ($rel in $Releases) {
+                $Asset = $rel.assets | Where-Object { $_.name -eq "klip-windows-x86_64.exe" } | Select-Object -First 1
+                if ($Asset -and $Asset.browser_download_url) {
+                    $DownloadUrl = $Asset.browser_download_url
+                    break
+                }
             }
         }
     } catch {
@@ -85,12 +94,27 @@ if (-not $BinaryFound) {
     }
 
     Write-Host "[INFO] Downloading binary from $DownloadUrl..." -ForegroundColor Cyan
+    $TempExe = "$KlipExe.tmp"
     try {
-        Invoke-WebRequest -Uri $DownloadUrl -OutFile $KlipExe -UseBasicParsing
+        Invoke-WebRequest -Uri $DownloadUrl -OutFile $TempExe -UseBasicParsing
+        try {
+            $SumText = (Invoke-WebRequest -Uri "$DownloadUrl.sha256" -UseBasicParsing).Content
+            $Expected = ($SumText -split '\s+')[0].Trim().ToLower()
+            $Actual = (Get-FileHash $TempExe -Algorithm SHA256).Hash.ToLower()
+            if ($Expected -and $Expected -ne $Actual) {
+                Remove-Item $TempExe -Force -ErrorAction SilentlyContinue
+                throw "SHA-256 verification failed for $DownloadUrl"
+            }
+            Write-Host "[✓] Verified SHA-256 checksum" -ForegroundColor Green
+        } catch [System.Net.WebException] {
+            Write-Warning "Checksum file unavailable; continuing without hash verification."
+        }
+        Move-Item -Path $TempExe -Destination $KlipExe -Force
         if (Test-Path $KlipExe) {
             $BinaryFound = $true
         }
     } catch {
+        Remove-Item $TempExe -Force -ErrorAction SilentlyContinue
         Write-Warning "Could not download GitHub release binary: $_"
     }
 }
@@ -102,19 +126,25 @@ if (-not (Test-Path $KlipExe)) {
 
 Write-Host "[✓] Installed klip.exe to $KlipExe" -ForegroundColor Green
 
-# 3. Add to User PATH persistently
-$UserPath = [Environment]::GetEnvironmentVariable("Path", [EnvironmentVariableTarget]::User)
+# 3. Add to User PATH persistently (preserving REG_EXPAND_SZ)
+$EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+$UserPath = if ($EnvKey) { $EnvKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } else { "" }
 $PathEntries = $UserPath -split ';' | Where-Object { $_ -ne "" }
 
 if ($PathEntries -notcontains $InstallDir) {
     Write-Host "[INFO] Adding $InstallDir to persistent User PATH..." -ForegroundColor Cyan
     $NewPath = ($PathEntries + $InstallDir) -join ';'
-    [Environment]::SetEnvironmentVariable("Path", $NewPath, [EnvironmentVariableTarget]::User)
+    if ($EnvKey) {
+        $EnvKey.SetValue("Path", $NewPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    } else {
+        [Environment]::SetEnvironmentVariable("Path", $NewPath, [EnvironmentVariableTarget]::User)
+    }
     $env:Path = "$env:Path;$InstallDir"
     Write-Host "[✓] User PATH updated" -ForegroundColor Green
 } else {
     Write-Host "[✓] PATH already contains $InstallDir" -ForegroundColor Green
 }
+if ($EnvKey) { $EnvKey.Close() }
 
 # 4. Configure Auto-start via Windows Registry
 if (-not $SkipAutoStart) {

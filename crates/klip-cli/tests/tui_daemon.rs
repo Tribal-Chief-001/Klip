@@ -132,11 +132,7 @@ async fn two_real_daemons_pair_sync_copy_back_and_unpair_through_the_tui() {
 
     // Show a code with LAN addresses (these daemons have discovery off) and let Beta use it.
     h.text("3");
-    assert!(
-        h.wait_for("Ticket (single use):", 10_000).await,
-        "{}",
-        h.screen()
-    );
+    assert!(h.wait_for("Ticket:", 10_000).await, "{}", h.screen());
     h.text("l");
     assert!(
         h.wait_for("LAN addresses included", 10_000).await,
@@ -144,7 +140,7 @@ async fn two_real_daemons_pair_sync_copy_back_and_unpair_through_the_tui() {
         h.screen()
     );
     assert!(
-        h.wait_for("Ticket (single use):", 10_000).await,
+        h.wait_for("Ticket:", 10_000).await,
         "the new code replaces the old one: {}",
         h.screen()
     );
@@ -280,10 +276,10 @@ async fn a_pairing_request_waiting_for_an_answer_is_replaced_by_a_notice_when_th
     let mut h = tui_for(&a);
     assert!(h.wait_for("ACTIVE", 10_000).await);
     h.text("3");
-    assert!(h.wait_for("Ticket (single use):", 10_000).await);
+    assert!(h.wait_for("Ticket:", 10_000).await);
     h.text("l");
     assert!(h.wait_for("LAN addresses included", 10_000).await);
-    assert!(h.wait_for("Ticket (single use):", 10_000).await);
+    assert!(h.wait_for("Ticket:", 10_000).await);
     let ticket = h.rt.app.pair.ticket.as_ref().unwrap().ticket.clone();
     let beta_sock = b.sock();
     let _join = tokio::spawn(async move { ipc(&beta_sock, IpcRequest::PairJoin { ticket }).await });

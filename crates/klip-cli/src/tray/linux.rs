@@ -99,6 +99,20 @@ impl Tray for KlipTray {
         icons::name_for(self.summary.state, self.summary.badge)
     }
 
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        let img =
+            super::raster::render(self.summary.state, self.summary.badge, 32, [255, 255, 255]);
+        let mut argb = Vec::with_capacity(img.data.len());
+        for px in img.data.as_chunks::<4>().0 {
+            argb.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
+        }
+        vec![ksni::Icon {
+            width: img.w as i32,
+            height: img.h as i32,
+            data: argb,
+        }]
+    }
+
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
             title: self.summary.title.clone(),
@@ -108,7 +122,7 @@ impl Tray for KlipTray {
         }
     }
 
-    /// A middle click sends the waiting image.
+    /// A middle click sends the waiting image (or notifies why it couldn't, e.g. daemon stopped).
     fn secondary_activate(&mut self, _x: i32, _y: i32) {
         let _ = self.tx.send(Cmd::Do(Action::SendImage));
     }

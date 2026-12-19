@@ -68,7 +68,9 @@ object FileSender {
             try {
                 waitForRoom(engine)
                 val views = sendOne(app, engine, item)
-                started += views.count { it.state != uniffi.klip_android.TransferStateView.FAILED }
+                if (views.any { it.state != uniffi.klip_android.TransferStateView.FAILED }) {
+                    started++
+                }
                 views.forEach { v ->
                     if (v.state == uniffi.klip_android.TransferStateView.FAILED) errors += (v.error ?: "failed") else devices += v.peer
                 }

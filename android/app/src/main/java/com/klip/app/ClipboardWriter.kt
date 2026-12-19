@@ -106,14 +106,15 @@ class ClipboardWriter(
             putExtra(CopyTrampolineActivity.EXTRA_IS_SENSITIVE, sensitive)
         }
         val pi = PendingIntent.getActivity(
-            ctx, System.currentTimeMillis().toInt(), intent,
+            ctx, REQUEST_TAP_TO_COPY, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val shown = if (sensitive) "Secret (tap to copy)" else text.take(80)
+        val shown = if (sensitive) "Secret (tap to copy)" else "New clip from linked device (tap to copy)"
         val n = NotificationCompat.Builder(ctx, KlipSyncService.CHANNEL_CLIP)
             .setSmallIcon(R.drawable.ic_stat_klip)
             .setContentTitle("Klip: tap to copy")
             .setContentText(shown)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setAutoCancel(true)
             .setContentIntent(pi)
             .setTimeoutAfter(5 * 60 * 1000L)
@@ -124,6 +125,7 @@ class ClipboardWriter(
 
     companion object {
         private const val TAG = "KlipClipboardWriter"
+        private const val REQUEST_TAP_TO_COPY = 40410
         private const val MAX_CLIPBOARD_BYTES = 900_000
         private const val MAX_TAP_TO_COPY_BYTES = 100_000
     }

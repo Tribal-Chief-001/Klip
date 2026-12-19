@@ -28,7 +28,9 @@ class FileTransferNotifier(private val ctx: Context) {
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private var polling = false
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    @Volatile private var polling = false
+    @Volatile private var channelReady = false
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
 
@@ -39,8 +41,13 @@ class FileTransferNotifier(private val ctx: Context) {
 
     private val tick = object : Runnable {
         override fun run() {
-            val running = update()
-            if (running) main.postDelayed(this, 1000) else { polling = false; releaseLocks() }
+            worker.execute {
+                val running = update()
+                main.post {
+                    if (running && polling) main.postDelayed(this, 1000)
+                    else { polling = false; releaseLocks() }
+                }
+            }
         }
     }
 
@@ -104,7 +111,8 @@ class FileTransferNotifier(private val ctx: Context) {
     }
 
     private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (channelReady || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        channelReady = true
         ctx.getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "File transfers", NotificationManager.IMPORTANCE_LOW).apply {
                 description = "Progress of files being sent or received"
@@ -120,7 +128,13 @@ class FileTransferNotifier(private val ctx: Context) {
             val w = wake ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "klip:transfer").also { wake = it; it.setReferenceCounted(false) }
             w.acquire(LOCK_MS)
             val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val l = wifi ?: wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "klip:transfer").also { wifi = it; it.setReferenceCounted(false) }
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            val l = wifi ?: wm.createWifiLock(mode, "klip:transfer").also { wifi = it; it.setReferenceCounted(false) }
             if (!l.isHeld) l.acquire()
         } catch (e: Throwable) {
             android.util.Log.w("KlipTransfers", "cannot hold the wake locks: ${e.message}")

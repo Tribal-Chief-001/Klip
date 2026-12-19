@@ -51,7 +51,11 @@ impl PairingTicket {
     pub fn decode(text: &str) -> Result<Self, NetError> {
         // Tolerate whatever a copy/paste brings along: spaces, line breaks, the `│` borders of the
         // terminal card, quotes. Tickets only contain ASCII letters and digits.
-        let t: String = text.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let t: String = text
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(MAX_TICKET_CHARS + 1)
+            .collect();
         if t.len() > MAX_TICKET_CHARS {
             return Err(NetError::Ticket("ticket is too long".into()));
         }

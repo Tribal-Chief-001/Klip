@@ -10,7 +10,6 @@
     <!-- Keeps the CPU and Wi-Fi awake only while a file is moving (FileTransferNotifier). -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Android 14+: the always-on connection uses specialUse (dataSync is limited to 6 h/24 h and
          cannot be started at boot once the app targets Android 15). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
@@ -24,6 +23,7 @@
 
     <application
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_klip"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_klip"
@@ -99,6 +99,7 @@
             android:name=".ShareImageActivity"
             android:exported="true"
             android:excludeFromRecents="true"
+            android:noHistory="true"
             android:label="@string/share_label"
             android:theme="@style/Theme.Klip.Transparent">
             <intent-filter>
@@ -113,6 +114,7 @@
             android:name=".ShareFileActivity"
             android:exported="true"
             android:excludeFromRecents="true"
+            android:noHistory="true"
             android:label="@string/share_file_label"
             android:theme="@style/Theme.Klip.Transparent">
             <intent-filter>
@@ -150,7 +152,7 @@
         <service
             android:name=".KlipSyncService"
             android:exported="false"
-            android:foregroundServiceType="dataSync|specialUse">
+            android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps a peer-to-peer connection open to the user's own paired devices so clipboard text can be exchanged in real time" />

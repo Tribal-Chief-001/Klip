@@ -13,7 +13,8 @@ use ratatui::Frame;
 
 pub fn key(app: &mut AppState, k: KeyEvent, fx: &mut Vec<Effect>) {
     match k.code {
-        KeyCode::Char('s') if matches!(app.conn, Conn::Down { .. }) => {
+        KeyCode::Char('s') if matches!(app.conn, Conn::Down { .. }) && !app.starting_daemon => {
+            app.starting_daemon = true;
             fx.push(Effect::StartDaemon);
             app.toast(ToastKind::Info, "Starting Klip…");
         }

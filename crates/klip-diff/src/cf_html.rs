@@ -12,10 +12,11 @@ pub const FRAGMENT_END_MARKER: &str = "<!--EndFragment-->";
 
 /// Extracts clean UTF-8 HTML from Windows CF_HTML clipboard format.
 pub fn cf_html_to_utf8(cf_html: &str) -> String {
-    // Attempt byte-offset based extraction if markers match
+    // Attempt marker-based extraction first (using rfind for end marker so literal
+    // `<!--EndFragment-->` inside the HTML payload does not truncate early).
     if let (Some(start_idx), Some(end_idx)) = (
         cf_html.find(FRAGMENT_START_MARKER),
-        cf_html.find(FRAGMENT_END_MARKER),
+        cf_html.rfind(FRAGMENT_END_MARKER),
     ) {
         let content_start = start_idx + FRAGMENT_START_MARKER.len();
         if content_start <= end_idx {
@@ -25,31 +26,33 @@ pub fn cf_html_to_utf8(cf_html: &str) -> String {
         }
     }
 
-    // Fallback: parse StartFragment header value
+    // Fallback: parse StartFragment/EndFragment strictly from header lines (before body/blank line).
+    let mut start_off: Option<usize> = None;
+    let mut end_off: Option<usize> = None;
     for line in cf_html.lines() {
-        if let Some(start_str) = line.strip_prefix("StartFragment:") {
-            if let Ok(offset) = start_str.trim().parse::<usize>() {
-                if let Some(end_offset_line) =
-                    cf_html.lines().find(|l| l.starts_with("EndFragment:"))
-                {
-                    if let Some(end_str) = end_offset_line.strip_prefix("EndFragment:") {
-                        if let Ok(end) = end_str.trim().parse::<usize>() {
-                            if offset <= end {
-                                if let Some(slice) = cf_html.get(offset..end) {
-                                    return slice.to_string();
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(slice) = cf_html.get(offset..) {
-                    return slice.to_string();
-                }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('<') {
+            break;
+        }
+        if let Some(s) = trimmed.strip_prefix("StartFragment:") {
+            start_off = s.trim().parse::<usize>().ok();
+        } else if let Some(s) = trimmed.strip_prefix("EndFragment:") {
+            end_off = s.trim().parse::<usize>().ok();
+        }
+    }
+    if let (Some(start), Some(end)) = (start_off, end_off) {
+        if start <= end
+            && end <= cf_html.len()
+            && cf_html.is_char_boundary(start)
+            && cf_html.is_char_boundary(end)
+        {
+            if let Some(slice) = cf_html.get(start..end) {
+                return slice.to_string();
             }
         }
     }
 
-    // Return as-is if no CF_HTML envelope detected
+    // Return as-is if no valid CF_HTML envelope detected.
     cf_html.to_string()
 }
 
@@ -85,5 +88,15 @@ mod tests {
 
         let extracted = cf_html_to_utf8(&cf_format);
         assert_eq!(extracted, original_html);
+    }
+
+    #[test]
+    fn test_cf_html_inner_end_marker_and_body_header_safety() {
+        let inner = "<pre><!--EndFragment--></pre>";
+        let cf = utf8_to_cf_html(inner);
+        assert_eq!(cf_html_to_utf8(&cf), inner);
+
+        let body_text = "<p>Example</p>\nStartFragment:0\nEndFragment:5\n";
+        assert_eq!(cf_html_to_utf8(body_text), body_text);
     }
 }

@@ -1487,3 +1487,63 @@ async fn a_held_image_that_nobody_received_stays_held_for_another_try() {
     );
     a.stop().await;
 }
+
+#[tokio::test]
+async fn copy_clip_and_paste_clip_respect_pause_and_round_trip() {
+    let a = start_daemon("Alpha", fresh_dir("a-copypaste"), false).await;
+    let b = start_daemon("Beta", fresh_dir("b-copypaste"), false).await;
+    assert!(matches!(
+        pair(&a, &b, true).await,
+        IpcResponse::PairSuccess { .. }
+    ));
+
+    // Normal CopyClip writes locally, sends to peer, and PasteClip reads it back.
+    let (ok, bad) = sent_report(
+        a.ipc(IpcRequest::CopyClip {
+            text: "hello copy-paste".into(),
+        })
+        .await,
+    );
+    assert_eq!(ok, vec!["Beta".to_string()]);
+    assert!(bad.is_empty(), "{bad:?}");
+    assert_eq!(
+        a.clipboard.current_text().as_deref(),
+        Some("hello copy-paste")
+    );
+    assert_eq!(
+        b.clipboard.current_text().as_deref(),
+        Some("hello copy-paste")
+    );
+    match a.ipc(IpcRequest::PasteClip).await {
+        IpcResponse::ClipboardContent { content_type, data } => {
+            assert_eq!(content_type, "text/plain");
+            assert_eq!(data, b"hello copy-paste");
+        }
+        other => panic!("unexpected PasteClip reply: {other:?}"),
+    }
+
+    // Empty CopyClip is rejected.
+    match a
+        .ipc(IpcRequest::CopyClip {
+            text: String::new(),
+        })
+        .await
+    {
+        IpcResponse::Error(e) => assert!(e.contains("empty"), "{e}"),
+        other => panic!("expected error for empty CopyClip, got {other:?}"),
+    }
+
+    // Paused daemon refuses CopyClip.
+    a.ipc(IpcRequest::Pause { duration_secs: 600 }).await;
+    match a
+        .ipc(IpcRequest::CopyClip {
+            text: "blocked while paused".into(),
+        })
+        .await
+    {
+        IpcResponse::Error(e) => assert!(e.contains("paused"), "{e}"),
+        other => panic!("expected paused error for CopyClip, got {other:?}"),
+    }
+    a.stop().await;
+    b.stop().await;
+}

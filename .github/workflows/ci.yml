@@ -41,6 +41,8 @@ jobs:
 
       - name: Run complete test suite
         run: cargo test --workspace --verbose
+        env:
+          KLIP_REQUIRE_DBUS_TESTS: "1"
 
       # Needs the process to itself (it measures memory while 1 GiB moves), so it is not in the parallel run above.
       - name: File transfer memory test (alone)
@@ -190,6 +192,9 @@ jobs:
 
       - name: Control channel and core tests
         run: cargo test -p klip-core -p klip-daemon
+
+      - name: TUI testkit tests
+        run: cargo test -p klip-tui --features testkit
 
       - name: Tray smoke start and stop (macOS)
         if: runner.os == 'macOS'
